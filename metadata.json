@@ -1,0 +1,6 @@
+{
+  "name": "RawStack HDR",
+  "description": "12-bit RAW burst HDR camera with custom Camera2 vendor tags, de-ghosted linear stacking, OpenGL ES 3.2 AgX/ACES tone mapping, custom .dcp/.cube LUT support, and bit-exact lossless LJ92 DNG export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

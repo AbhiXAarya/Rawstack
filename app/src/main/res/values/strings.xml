@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">RawStack HDR</string>
+    <string name="camera_permission_title">Camera Access Required</string>
+    <string name="camera_permission_body">RawStack HDR needs Camera2 RAW access to capture bracketed 12-bit sensor bursts and inspect device vendor tags.</string>
+    <string name="grant_camera_permission">Grant Camera Access</string>
+    <string name="open_studio_sample">Load Synthetic 12-Bit Test Burst</string>
+    <string name="nav_camera">Capture</string>
+    <string name="nav_studio">HDR Studio</string>
+    <string name="nav_settings">Sensor</string>
+    <string name="export_uncompressed_dng">Save Uncompressed 12-Bit DNG</string>
+    <string name="export_lossless_dng">Export Lossless LJ92 12-Bit DNG</string>
+    <string name="inspect_vendor_keys">Inspect Device Vendor Keys</string>
+    <string name="load_dcp_profile">Load .dcp Profile</string>
+    <string name="load_cube_lut">Load .cube 3D LUT</string>
+    <string name="cd_shutter">Capture RAW HDR burst</string>
+    <string name="cd_settings">Open sensor and vendor tag settings</string>
+    <string name="cd_studio">Open post-capture HDR studio</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_before_after">Toggle before and after comparison</string>
+    <string name="cd_clipping">Toggle highlight clipping zebra overlay</string>
+    <string name="cd_deghost">Toggle motion de-ghost mask overlay</string>
+    <string name="cd_switch_camera">Switch camera lens</string>
+</resources>
+
