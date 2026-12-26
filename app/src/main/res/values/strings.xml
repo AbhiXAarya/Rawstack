@@ -20,5 +20,13 @@
     <string name="cd_clipping">Toggle highlight clipping zebra overlay</string>
     <string name="cd_deghost">Toggle motion de-ghost mask overlay</string>
     <string name="cd_switch_camera">Switch camera lens</string>
+    <string name="cd_close_panel">Close panel</string>
+    <string name="top_lut">LUT</string>
+    <string name="top_nr">NR</string>
+    <string name="top_gpu">GPU</string>
+    <string name="panel_luts_title">3D .cube LUTs</string>
+    <string name="panel_nr_title">Noise Reduction</string>
+    <string name="panel_tonemap_title">Tone Mapping</string>
+    <string name="lut_empty_hint">Import a 33³ .cube LUT to preview it with live GPU rendering.</string>
 </resources>
 

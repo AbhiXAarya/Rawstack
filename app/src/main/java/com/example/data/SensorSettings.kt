@@ -17,12 +17,22 @@ enum class ExportMode(val label: String, val compressionTag: Int) {
     LOSSLESS_LJ92_12BIT("Lossless LJ92 12-Bit DNG", 7),
 }
 
+enum class CaptureMode(val label: String) {
+    BURST("Burst"),
+    PHOTO("Photo"),
+}
+
 enum class ToneMapperMode(val id: Int, val label: String, val shortLabel: String, val description: String) {
     AGX(0, "AgX", "AgX", "Troy Sobotka log-domain sigmoid with natural highlight desaturation"),
     AGX_PUNCHY(1, "AgX Punchy", "AgX+", "AgX with deeper toe contrast and vivid midtone separation"),
-    ACES_FILMIC(2, "ACES Filmic", "ACES", "Stephen Hill AP1 RRT+ODT cinema curve for wide dynamic range"),
+    ACES_FILMIC(2, "ACES", "ACES", "Stephen Hill AP1 RRT+ODT cinema curve for wide dynamic range"),
     DCP_CURVE(3, "DCP Curve", "DCP", "Applies loaded Adobe .dcp ColorMatrix & ProfileToneCurve"),
     LINEAR(4, "Linear", "LIN", "Direct linear-to-sRGB OETF with minimal roll-off"),
+    ;
+
+    companion object {
+        val CAMERA_PRIMARY = listOf(AGX, ACES_FILMIC)
+    }
 }
 
 enum class WhiteLevelPreset(val label: String, val bitDepth: Int, val value: Int) {
@@ -40,6 +50,7 @@ object EvStepOptions {
 }
 
 data class SensorSettings(
+    val captureMode: CaptureMode = CaptureMode.PHOTO,
     val frameCount: Int = 5,
     val evBracketStep: Float = 1.5f,
     val customVendorTagEnabled: Boolean = false,
@@ -56,6 +67,14 @@ data class SensorSettings(
     val deghostThreshold: Float = 0.085f,
     val toneMapper: ToneMapperMode = ToneMapperMode.AGX,
     val defaultExportMode: ExportMode = ExportMode.LOSSLESS_LJ92_12BIT,
+    val gpuPreviewEnabled: Boolean = true,
+    val temporalDenoiseEnabled: Boolean = true,
+    val temporalDenoiseStrength: Float = 0.60f,
+    val chromaDenoiseEnabled: Boolean = true,
+    val chromaDenoiseStrength: Float = 0.55f,
+    val luminanceDenoiseEnabled: Boolean = false,
+    val luminanceDenoiseStrength: Float = 0.35f,
+    val lutStrength: Float = 1.0f,
     val activeDcpPath: String = "",
     val activeDcpName: String = "",
     val activeCubeLutPath: String = "",

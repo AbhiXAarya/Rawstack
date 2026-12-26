@@ -40,6 +40,9 @@ class MainActivity : ComponentActivity() {
                 val telemetry by viewModel.cameraTelemetry.collectAsStateWithLifecycle()
                 val studioState by viewModel.studioState.collectAsStateWithLifecycle()
                 val deviceCaps by viewModel.deviceCapabilities.collectAsStateWithLifecycle()
+                val importedLuts by viewModel.importedLuts.collectAsStateWithLifecycle()
+                val lastThumbnail by viewModel.lastThumbnail.collectAsStateWithLifecycle()
+                val cameraNotice by viewModel.cameraNotice.collectAsStateWithLifecycle()
 
                 var hasCameraPermission by remember {
                     mutableStateOf(
@@ -77,20 +80,30 @@ class MainActivity : ComponentActivity() {
                         settings = settings,
                         hasCameraPermission = hasCameraPermission,
                         hasStackedResult = studioState.stackedResult != null,
+                        lastThumbnail = lastThumbnail,
+                        activeCubeLut = studioState.activeCubeLut,
+                        importedLuts = importedLuts,
                         isProcessing = studioState.isProcessing,
                         processingProgress = studioState.processingProgress,
                         processingLabel = studioState.processingLabel,
-                        activeDcpName = studioState.activeDcp?.profileName ?: settings.activeDcpName,
-                        activeLutName = studioState.activeCubeLut?.title ?: settings.activeCubeLutName,
+                        cameraNotice = cameraNotice,
+                        onDismissNotice = { viewModel.clearCameraNotice() },
                         onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                        onCaptureBurst = { viewModel.captureBurstAndStack() },
-                        onLoadTestBurst = { viewModel.loadSyntheticTestBurst() },
-                        onSelectFrameCount = { viewModel.setFrameCount(it) },
-                        onCycleToneMapper = {
-                            val entries = ToneMapperMode.entries
-                            val next = entries[(settings.toneMapper.ordinal + 1) % entries.size]
-                            viewModel.setToneMapper(next)
+                        onSelectCaptureMode = { viewModel.setCaptureMode(it) },
+                        onShutterPhoto = { useHw -> viewModel.capturePhotoLosslessDng(useHw) },
+                        onShutterBurst = { useHw ->
+                            if (useHw) viewModel.captureBurstAndStack()
+                            else viewModel.loadSyntheticTestBurst()
                         },
+                        onToggleGpuPreview = { viewModel.toggleGpuPreview() },
+                        onSelectToneMapper = { viewModel.setToneMapper(it) },
+                        onUpdateNoiseReduction = { tOn, tAmt, cOn, cAmt, lOn, lAmt ->
+                            viewModel.updateNoiseReduction(tOn, tAmt, cOn, cAmt, lOn, lAmt)
+                        },
+                        onSelectLut = { viewModel.selectImportedLut(it) },
+                        onDeleteLut = { viewModel.deleteImportedLut(it) },
+                        onImportCubeLut = { cubePicker.launch(arrayOf("*/*")) },
+                        onChangeLutStrength = { viewModel.setLutStrength(it) },
                         onOpenStudio = { viewModel.navigateTo(AppScreen.STUDIO) },
                         onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                     )

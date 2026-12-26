@@ -46,6 +46,8 @@ data class CameraUiTelemetry(
     val rawResolutionLabel: String = "—",
     val liveExposureNs: Long = 10_000_000L,
     val liveIso: Int = 100,
+    val liveZoomRatio: Float = 1.0f,
+    val maxZoomRatio: Float = 4.0f,
     val burstCapturedCount: Int = 0,
     val burstTargetCount: Int = 5,
     val vendorTagStatus: String = "Off",
@@ -85,6 +87,12 @@ class Camera2RawController(private val context: Context) {
 
     @Volatile
     private var lastIso: Int = 100
+
+    @Volatile
+    private var currentZoomRatio: Float = 1.0f
+
+    @Volatile
+    private var activeMaxZoom: Float = 4.0f
 
     private fun ensureThread() {
         if (bgThread == null) {
@@ -132,6 +140,13 @@ class Camera2RawController(private val context: Context) {
             return
         }
         currentCharacteristics = chars
+        activeMaxZoom = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 4.0f
+        } else {
+            chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+        }.coerceAtLeast(1.0f)
+        currentZoomRatio = 1.0f
+        _telemetry.value = _telemetry.value.copy(liveZoomRatio = 1.0f, maxZoomRatio = activeMaxZoom)
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val rawSensorSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
@@ -254,11 +269,13 @@ class Camera2RawController(private val context: Context) {
             addTarget(pSurf)
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            applyZoomToBuilder(this, currentZoomRatio)
         }
         val tagStatus = injectCustomVendorTag(reqBuilder, currentSettings)
         _telemetry.value = _telemetry.value.copy(
             status = if (rawReader != null) CameraStatus.PREVIEWING else CameraStatus.NO_RAW_SUPPORT,
             vendorTagStatus = tagStatus,
+            liveZoomRatio = currentZoomRatio,
         )
 
         runCatching {
@@ -291,6 +308,33 @@ class Camera2RawController(private val context: Context) {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         startPreview(device, session)
+    }
+
+    fun setZoomRatio(ratio: Float) {
+        val clamped = ratio.coerceIn(1.0f, activeMaxZoom)
+        currentZoomRatio = clamped
+        _telemetry.value = _telemetry.value.copy(liveZoomRatio = clamped)
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        startPreview(device, session)
+    }
+
+    private fun applyZoomToBuilder(builder: CaptureRequest.Builder, zoom: Float) {
+        val clamped = zoom.coerceIn(1.0f, activeMaxZoom)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            runCatching { builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped) }
+        } else {
+            val activeArray = currentCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                ?: return
+            val cropW = (activeArray.width() / clamped).toInt().coerceAtLeast(1)
+            val cropH = (activeArray.height() / clamped).toInt().coerceAtLeast(1)
+            val left = (activeArray.width() - cropW) / 2
+            val top = (activeArray.height() - cropH) / 2
+            builder.set(
+                CaptureRequest.SCALER_CROP_REGION,
+                android.graphics.Rect(left, top, left + cropW, top + cropH),
+            )
+        }
     }
 
     /**
@@ -330,6 +374,98 @@ class Camera2RawController(private val context: Context) {
         } catch (t: Throwable) {
             Log.w(tag, "Vendor tag ignored: ${t.message}")
             "Rejected: ${t.javaClass.simpleName}"
+        }
+    }
+
+    /**
+     * Captures a single full-resolution RAW_SENSOR (or RAW12 fallback) frame for Photo mode,
+     * which is immediately compressed into a mathematically Lossless JPEG (LJ92) 12-bit DNG.
+     */
+    suspend fun captureSingleRawPhoto(
+        settings: SensorSettings,
+    ): Result<Pair<CapturedRawFrame, RawBurstMetadata>> {
+        val device = cameraDevice
+            ?: return Result.failure(IllegalStateException("Hardware camera is not active."))
+        val session = captureSession
+            ?: return Result.failure(IllegalStateException("Camera capture session is not ready."))
+        val reader = rawReader
+            ?: return Result.failure(IllegalStateException("This device does not expose a Camera2 RAW stream."))
+        val chars = currentCharacteristics
+            ?: return Result.failure(IllegalStateException("Missing camera characteristics."))
+
+        val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(reader.surface)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            applyZoomToBuilder(this, currentZoomRatio)
+        }
+        injectCustomVendorTag(reqBuilder, settings)
+
+        val frameDeferred = CompletableDeferred<CapturedRawFrame>()
+        val resultDeferred = CompletableDeferred<TotalCaptureResult>()
+
+        _telemetry.value = _telemetry.value.copy(
+            status = CameraStatus.CAPTURING_BURST,
+            burstCapturedCount = 0,
+            burstTargetCount = 1,
+        )
+
+        reader.setOnImageAvailableListener({ r ->
+            val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
+            try {
+                val plane = img.planes[0]
+                val buf = plane.buffer
+                val copy = ByteArray(buf.remaining())
+                buf.get(copy)
+                val frame = CapturedRawFrame(
+                    buffer = copy,
+                    width = img.width,
+                    height = img.height,
+                    rowStrideBytes = plane.rowStride,
+                    isPackedRaw12 = (img.format == ImageFormat.RAW12),
+                    exposureTimeNs = lastExposureNs,
+                    iso = lastIso,
+                    evOffset = 0f,
+                )
+                _telemetry.value = _telemetry.value.copy(burstCapturedCount = 1)
+                frameDeferred.complete(frame)
+            } finally {
+                img.close()
+            }
+        }, bgHandler)
+
+        return runCatching {
+            session.capture(
+                reqBuilder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult,
+                    ) {
+                        resultDeferred.complete(result)
+                    }
+                },
+                bgHandler,
+            )
+            val frame = withTimeoutOrNull(8_000L) { frameDeferred.await() }
+                ?: error("Timed out waiting for RAW photo frame.")
+            val result = withTimeoutOrNull(3_000L) { resultDeferred.await() }
+            reader.setOnImageAvailableListener(null, bgHandler)
+            _telemetry.value = _telemetry.value.copy(status = CameraStatus.PREVIEWING)
+
+            val meta = extractMetadata(chars, result, frame.width, frame.height, settings)
+            val adjusted = frame.copy(
+                exposureTimeNs = result?.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME) ?: lastExposureNs,
+                iso = result?.get(TotalCaptureResult.SENSOR_SENSITIVITY) ?: lastIso,
+            )
+            adjusted to meta
+        }.onFailure {
+            reader.setOnImageAvailableListener(null, bgHandler)
+            _telemetry.value = _telemetry.value.copy(status = CameraStatus.PREVIEWING)
         }
     }
 

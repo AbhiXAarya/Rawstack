@@ -397,7 +397,7 @@ object RawHdrProcessor {
         } else {
             4095f
         }
-        val count = settings.frameCount.coerceIn(3, 12)
+        val count = settings.frameCount.coerceIn(1, 30)
         val evStep = settings.evBracketStep
         val midIdx = count / 2
         val baseExpNs = 10_000_000L // 1/100s

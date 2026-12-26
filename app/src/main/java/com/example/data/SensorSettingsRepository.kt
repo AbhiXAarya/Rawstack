@@ -41,6 +41,15 @@ class SensorSettingsRepository(private val context: Context) {
         val DCP_NAME = stringPreferencesKey("active_dcp_name")
         val CUBE_PATH = stringPreferencesKey("active_cube_lut_path")
         val CUBE_NAME = stringPreferencesKey("active_cube_lut_name")
+        val CAPTURE_MODE = stringPreferencesKey("capture_mode")
+        val GPU_PREVIEW = booleanPreferencesKey("gpu_preview_enabled")
+        val TEMPORAL_NR_ON = booleanPreferencesKey("temporal_denoise_enabled")
+        val TEMPORAL_NR_AMT = floatPreferencesKey("temporal_denoise_strength")
+        val CHROMA_NR_ON = booleanPreferencesKey("chroma_denoise_enabled")
+        val CHROMA_NR_AMT = floatPreferencesKey("chroma_denoise_strength")
+        val LUMA_NR_ON = booleanPreferencesKey("luminance_denoise_enabled")
+        val LUMA_NR_AMT = floatPreferencesKey("luminance_denoise_strength")
+        val LUT_STRENGTH = floatPreferencesKey("lut_strength")
     }
 
     val settingsFlow: Flow<SensorSettings> = context.sensorSettingsDataStore.data
@@ -83,6 +92,17 @@ class SensorSettingsRepository(private val context: Context) {
                 activeDcpName = prefs[Keys.DCP_NAME] ?: "",
                 activeCubeLutPath = prefs[Keys.CUBE_PATH] ?: "",
                 activeCubeLutName = prefs[Keys.CUBE_NAME] ?: "",
+                captureMode = runCatching {
+                    CaptureMode.valueOf(prefs[Keys.CAPTURE_MODE] ?: CaptureMode.PHOTO.name)
+                }.getOrDefault(CaptureMode.PHOTO),
+                gpuPreviewEnabled = prefs[Keys.GPU_PREVIEW] ?: true,
+                temporalDenoiseEnabled = prefs[Keys.TEMPORAL_NR_ON] ?: true,
+                temporalDenoiseStrength = (prefs[Keys.TEMPORAL_NR_AMT] ?: 0.60f).coerceIn(0f, 1f),
+                chromaDenoiseEnabled = prefs[Keys.CHROMA_NR_ON] ?: true,
+                chromaDenoiseStrength = (prefs[Keys.CHROMA_NR_AMT] ?: 0.55f).coerceIn(0f, 1f),
+                luminanceDenoiseEnabled = prefs[Keys.LUMA_NR_ON] ?: false,
+                luminanceDenoiseStrength = (prefs[Keys.LUMA_NR_AMT] ?: 0.35f).coerceIn(0f, 1f),
+                lutStrength = (prefs[Keys.LUT_STRENGTH] ?: 1.0f).coerceIn(0f, 1f),
             )
         }
 
@@ -132,6 +152,34 @@ class SensorSettingsRepository(private val context: Context) {
     suspend fun updateActiveCubeLut(path: String, name: String) = edit { prefs ->
         prefs[Keys.CUBE_PATH] = path
         prefs[Keys.CUBE_NAME] = name
+    }
+
+    suspend fun updateCaptureMode(mode: CaptureMode) = edit { prefs ->
+        prefs[Keys.CAPTURE_MODE] = mode.name
+    }
+
+    suspend fun updateGpuPreviewEnabled(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.GPU_PREVIEW] = enabled
+    }
+
+    suspend fun updateNoiseReduction(
+        temporalEnabled: Boolean,
+        temporalStrength: Float,
+        chromaEnabled: Boolean,
+        chromaStrength: Float,
+        luminanceEnabled: Boolean,
+        luminanceStrength: Float,
+    ) = edit { prefs ->
+        prefs[Keys.TEMPORAL_NR_ON] = temporalEnabled
+        prefs[Keys.TEMPORAL_NR_AMT] = temporalStrength.coerceIn(0f, 1f)
+        prefs[Keys.CHROMA_NR_ON] = chromaEnabled
+        prefs[Keys.CHROMA_NR_AMT] = chromaStrength.coerceIn(0f, 1f)
+        prefs[Keys.LUMA_NR_ON] = luminanceEnabled
+        prefs[Keys.LUMA_NR_AMT] = luminanceStrength.coerceIn(0f, 1f)
+    }
+
+    suspend fun updateLutStrength(strength: Float) = edit { prefs ->
+        prefs[Keys.LUT_STRENGTH] = strength.coerceIn(0f, 1f)
     }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
