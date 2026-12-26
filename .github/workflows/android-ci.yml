@@ -1,0 +1,97 @@
+name: RawStack HDR Android CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_native_ndk:
+        description: "Compile C++ NDK/CMake pipeline with OpenCV Android SDK"
+        type: boolean
+        required: false
+        default: false
+      opencv_version:
+        description: "OpenCV Android SDK version (used when build_native_ndk is true)"
+        type: string
+        required: false
+        default: "4.10.0"
+
+jobs:
+  build-apk:
+    name: Test & Build Debug APK
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" || true
+
+      - name: Install NDK, CMake & OpenCV Android SDK (optional)
+        if: ${{ inputs.build_native_ndk == true }}
+        env:
+          OPENCV_VER: ${{ inputs.opencv_version }}
+        run: |
+          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+          curl -fsSL -o opencv-android.zip \
+            "https://github.com/opencv/opencv/releases/download/${OPENCV_VER}/opencv-${OPENCV_VER}-android-sdk.zip"
+          unzip -q opencv-android.zip -d "${RUNNER_TEMP}"
+          echo "OPENCV_SDK_DIR=${RUNNER_TEMP}/OpenCV-android-sdk/sdk/native/jni" >> "${GITHUB_ENV}"
+
+      - name: Ensure debug keystore exists for signingConfig
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run RAW/LJ92/DNG/DCP/CUBE unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        run: |
+          if [ "${{ inputs.build_native_ndk }}" = "true" ]; then
+            ./gradlew :app:assembleDebug \
+              -PenableNativeNdk=true \
+              -PopencvSdkDir="${OPENCV_SDK_DIR}" \
+              --stacktrace
+          else
+            ./gradlew :app:assembleDebug --stacktrace
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rawstack-hdr-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
