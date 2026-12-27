@@ -59,6 +59,22 @@ class SensorSettingsRepository(private val context: Context) {
         val AWB_ENABLED = booleanPreferencesKey("auto_wb_enabled")
         val WB_KELVIN = intPreferencesKey("wb_kelvin")
         val WB_TINT = floatPreferencesKey("wb_tint")
+        val PHOTO_EXPORT_FORMAT = stringPreferencesKey("photo_export_format")
+        val EV_BIAS = floatPreferencesKey("ev_bias")
+        val AF_ENABLED = booleanPreferencesKey("auto_focus_enabled")
+        val MANUAL_FOCUS = floatPreferencesKey("manual_focus_norm")
+        val FOCUS_PEAKING = booleanPreferencesKey("focus_peaking_enabled")
+        val ZEBRA_CLIPPING = booleanPreferencesKey("zebra_clipping_enabled")
+        val HISTOGRAM_ON = booleanPreferencesKey("histogram_enabled")
+        val GRID_MODE = stringPreferencesKey("grid_overlay_mode")
+        val HORIZON_ON = booleanPreferencesKey("horizon_level_enabled")
+        val SELF_TIMER = intPreferencesKey("self_timer_seconds")
+        val DPC_ON = booleanPreferencesKey("dead_pixel_correction_enabled")
+        val LSC_ON = booleanPreferencesKey("lens_shading_correction_enabled")
+        val PRESET_C1 = stringPreferencesKey("preset_c1_raw")
+        val PRESET_C2 = stringPreferencesKey("preset_c2_raw")
+        val LOOK_CONTRAST = floatPreferencesKey("look_contrast")
+        val LOOK_SATURATION = floatPreferencesKey("look_saturation")
     }
 
     val settingsFlow: Flow<SensorSettings> = context.sensorSettingsDataStore.data
@@ -122,6 +138,30 @@ class SensorSettingsRepository(private val context: Context) {
                 autoWhiteBalanceEnabled = prefs[Keys.AWB_ENABLED] ?: true,
                 whiteBalanceKelvin = (prefs[Keys.WB_KELVIN] ?: 5500).coerceIn(2500, 9000),
                 whiteBalanceTint = (prefs[Keys.WB_TINT] ?: 0f).coerceIn(-50f, 50f),
+                photoExportFormat = runCatching {
+                    BurstExportFormat.valueOf(prefs[Keys.PHOTO_EXPORT_FORMAT] ?: BurstExportFormat.DNG.name)
+                }.getOrDefault(BurstExportFormat.DNG),
+                evBias = (prefs[Keys.EV_BIAS] ?: 0f).coerceIn(-3f, 3f),
+                autoFocusEnabled = prefs[Keys.AF_ENABLED] ?: true,
+                manualFocusNormalized = (prefs[Keys.MANUAL_FOCUS] ?: 0.5f).coerceIn(0f, 1f),
+                focusPeakingEnabled = prefs[Keys.FOCUS_PEAKING] ?: false,
+                zebraClippingEnabled = prefs[Keys.ZEBRA_CLIPPING] ?: false,
+                histogramEnabled = prefs[Keys.HISTOGRAM_ON] ?: false,
+                gridOverlayMode = runCatching {
+                    GridOverlayMode.valueOf(prefs[Keys.GRID_MODE] ?: GridOverlayMode.NONE.name)
+                }.getOrDefault(GridOverlayMode.NONE),
+                horizonLevelEnabled = prefs[Keys.HORIZON_ON] ?: false,
+                selfTimerSeconds = when (prefs[Keys.SELF_TIMER] ?: 0) {
+                    3 -> 3
+                    10 -> 10
+                    else -> 0
+                },
+                deadPixelCorrectionEnabled = prefs[Keys.DPC_ON] ?: true,
+                lensShadingCorrectionEnabled = prefs[Keys.LSC_ON] ?: true,
+                presetC1Raw = prefs[Keys.PRESET_C1] ?: "",
+                presetC2Raw = prefs[Keys.PRESET_C2] ?: "",
+                lookContrast = (prefs[Keys.LOOK_CONTRAST] ?: 0f).coerceIn(-1f, 1f),
+                lookSaturation = (prefs[Keys.LOOK_SATURATION] ?: 0f).coerceIn(-1f, 1f),
             )
         }
 
@@ -219,6 +259,82 @@ class SensorSettingsRepository(private val context: Context) {
         prefs[Keys.AWB_ENABLED] = autoEnabled
         prefs[Keys.WB_KELVIN] = kelvin.coerceIn(2500, 9000)
         prefs[Keys.WB_TINT] = tint.coerceIn(-50f, 50f)
+    }
+
+    suspend fun updatePhotoExportFormat(format: BurstExportFormat) = edit { prefs ->
+        prefs[Keys.PHOTO_EXPORT_FORMAT] = format.name
+    }
+
+    suspend fun updateEvBias(ev: Float) = edit { prefs ->
+        prefs[Keys.EV_BIAS] = ev.coerceIn(-3f, 3f)
+    }
+
+    suspend fun updateFocus(autoEnabled: Boolean, manualNormalized: Float) = edit { prefs ->
+        prefs[Keys.AF_ENABLED] = autoEnabled
+        prefs[Keys.MANUAL_FOCUS] = manualNormalized.coerceIn(0f, 1f)
+    }
+
+    suspend fun updateFocusPeaking(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.FOCUS_PEAKING] = enabled
+    }
+
+    suspend fun updateZebraClipping(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.ZEBRA_CLIPPING] = enabled
+    }
+
+    suspend fun updateHistogramEnabled(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.HISTOGRAM_ON] = enabled
+    }
+
+    suspend fun updateGridOverlayMode(mode: GridOverlayMode) = edit { prefs ->
+        prefs[Keys.GRID_MODE] = mode.name
+    }
+
+    suspend fun updateHorizonLevelEnabled(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.HORIZON_ON] = enabled
+    }
+
+    suspend fun updateSelfTimerSeconds(seconds: Int) = edit { prefs ->
+        prefs[Keys.SELF_TIMER] = when (seconds) {
+            3 -> 3
+            10 -> 10
+            else -> 0
+        }
+    }
+
+    suspend fun updateImageCorrections(dpcEnabled: Boolean, lscEnabled: Boolean) = edit { prefs ->
+        prefs[Keys.DPC_ON] = dpcEnabled
+        prefs[Keys.LSC_ON] = lscEnabled
+    }
+
+    suspend fun savePreset(slot: Int, preset: CameraPreset) = edit { prefs ->
+        if (slot == 1) prefs[Keys.PRESET_C1] = preset.encode()
+        else prefs[Keys.PRESET_C2] = preset.encode()
+    }
+
+    suspend fun applyPreset(preset: CameraPreset) = edit { prefs ->
+        prefs[Keys.PHOTO_EXPORT_FORMAT] = preset.photoExportFormat.name
+        prefs[Keys.ASPECT_RATIO] = preset.aspectRatio.name
+        prefs[Keys.TONE_MAPPER] = preset.toneMapper.name
+        prefs[Keys.AE_ENABLED] = preset.autoExposureEnabled
+        prefs[Keys.MANUAL_ISO] = preset.manualIso.coerceIn(50, 12800)
+        prefs[Keys.MANUAL_SHUTTER_NS] = preset.manualShutterNs.coerceIn(100_000L, 4_000_000_000L)
+        prefs[Keys.EV_BIAS] = preset.evBias.coerceIn(-3f, 3f)
+        prefs[Keys.AWB_ENABLED] = preset.autoWhiteBalanceEnabled
+        prefs[Keys.WB_KELVIN] = preset.whiteBalanceKelvin.coerceIn(2500, 9000)
+        prefs[Keys.WB_TINT] = preset.whiteBalanceTint.coerceIn(-50f, 50f)
+        prefs[Keys.CUBE_PATH] = preset.activeCubeLutPath
+        prefs[Keys.CUBE_NAME] = preset.activeCubeLutName
+        prefs[Keys.LUT_STRENGTH] = preset.lutStrength.coerceIn(0f, 1f)
+        prefs[Keys.LOOK_CONTRAST] = preset.lookContrast.coerceIn(-1f, 1f)
+        prefs[Keys.LOOK_SATURATION] = preset.lookSaturation.coerceIn(-1f, 1f)
+        prefs[Keys.FOCUS_PEAKING] = preset.focusPeakingEnabled
+        prefs[Keys.GRID_MODE] = preset.gridOverlayMode.name
+    }
+
+    suspend fun updateLookStyle(contrast: Float, saturation: Float) = edit { prefs ->
+        prefs[Keys.LOOK_CONTRAST] = contrast.coerceIn(-1f, 1f)
+        prefs[Keys.LOOK_SATURATION] = saturation.coerceIn(-1f, 1f)
     }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {

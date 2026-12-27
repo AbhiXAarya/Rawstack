@@ -19,6 +19,7 @@ data class ImportedLutEntry(
     val fileName: String,
     val lut: CubeLut3D,
     val previewBitmap: Bitmap,
+    val isBuiltIn: Boolean = false,
 )
 
 object CubeLutLibrary {
@@ -61,15 +62,16 @@ object CubeLutLibrary {
     }
 
     /**
-     * Scans `filesDir/luts` and loads all persisted `.cube` LUTs sorted newest-first.
+     * Loads all persisted user-imported `.cube` LUTs (newest-first) followed by the
+     * 10 built-in 33³ photographic & cinematic LUTs.
      */
     fun loadAll(context: Context, basePreview: Bitmap? = null): List<ImportedLutEntry> {
         val dir = lutDir(context)
         val files = dir.listFiles { f -> f.isFile && f.extension.equals("cube", ignoreCase = true) }
             ?.sortedByDescending { it.lastModified() }
-            ?: return emptyList()
+            ?: emptyList()
 
-        val result = ArrayList<ImportedLutEntry>(files.size)
+        val result = ArrayList<ImportedLutEntry>(files.size + BuiltInCubeLuts.specs.size)
         for (file in files) {
             val text = runCatching { file.readText() }.getOrNull() ?: continue
             val parsed = CubeLutParser.parse(text, file.name).getOrNull() ?: continue
@@ -80,13 +82,41 @@ object CubeLutLibrary {
                 fileName = file.name,
                 lut = parsed,
                 previewBitmap = thumb,
+                isBuiltIn = false,
+            )
+        }
+        val refBase = basePreview ?: createReferenceChartBitmap(THUMB_W, THUMB_H)
+        for ((spec, lut) in BuiltInCubeLuts.buildAll()) {
+            val thumb = renderPreviewThumbnail(lut, refBase)
+            result += ImportedLutEntry(
+                id = "builtin_${spec.id}",
+                filePath = spec.virtualPath,
+                fileName = spec.fileName,
+                lut = lut,
+                previewBitmap = thumb,
+                isBuiltIn = true,
             )
         }
         return result
     }
 
-    fun deleteLut(entry: ImportedLutEntry): Boolean =
-        runCatching { File(entry.filePath).delete() }.getOrDefault(false)
+    /**
+     * Resolves a saved LUT path whether it refers to a built-in `builtin:<id>` LUT
+     * or an imported `.cube` file on disk.
+     */
+    fun resolveLutByPath(path: String, fallbackName: String): CubeLut3D? {
+        if (BuiltInCubeLuts.isBuiltInPath(path)) {
+            return BuiltInCubeLuts.buildByPath(path)
+        }
+        val file = File(path)
+        if (!file.exists()) return null
+        return runCatching { CubeLutParser.parse(file.readText(), fallbackName).getOrNull() }.getOrNull()
+    }
+
+    fun deleteLut(entry: ImportedLutEntry): Boolean {
+        if (entry.isBuiltIn) return false
+        return runCatching { File(entry.filePath).delete() }.getOrDefault(false)
+    }
 
     /**
      * Generates a clean reference swatch card when no live camera frame is available yet,

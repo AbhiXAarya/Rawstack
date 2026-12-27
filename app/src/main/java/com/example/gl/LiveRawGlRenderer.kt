@@ -38,6 +38,12 @@ data class LiveRawPreviewParams(
     val aspectW: Float = 4f,
     val aspectH: Float = 3f,
     val exposureGain: Float = 1.0f,
+    val zebraEnabled: Boolean = false,
+    val focusPeakingEnabled: Boolean = false,
+    val bypassLook: Boolean = false,
+    val splitRatio: Float = 0f, // 0f = full graded, 0.01..0.99 = split compare divider
+    val lookContrast: Float = 0f,
+    val lookSaturation: Float = 0f,
 )
 
 /**
@@ -109,6 +115,12 @@ class LiveRawGlRenderer(
     private var uRotation = -1
     private var uMirrorX = -1
     private var uCropScale = -1
+    private var uZebra = -1
+    private var uFocusPeaking = -1
+    private var uBypassLook = -1
+    private var uSplitRatio = -1
+    private var uContrast = -1
+    private var uSaturation = -1
 
     fun submitRawFrame(packet: LiveRawFramePacket) {
         pendingRaw = packet
@@ -235,6 +247,12 @@ class LiveRawGlRenderer(
         GLES30.glUniform1i(uRotation, rotationDeg)
         GLES30.glUniform1i(uMirrorX, if (mirrorX) 1 else 0)
         GLES30.glUniform2f(uCropScale, cropX, cropY)
+        GLES30.glUniform1i(uZebra, if (p.zebraEnabled) 1 else 0)
+        GLES30.glUniform1i(uFocusPeaking, if (p.focusPeakingEnabled) 1 else 0)
+        GLES30.glUniform1i(uBypassLook, if (p.bypassLook) 1 else 0)
+        GLES30.glUniform1f(uSplitRatio, p.splitRatio)
+        GLES30.glUniform1f(uContrast, p.lookContrast.coerceIn(-1f, 1f))
+        GLES30.glUniform1f(uSaturation, p.lookSaturation.coerceIn(-1f, 1f))
 
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
@@ -310,6 +328,12 @@ class LiveRawGlRenderer(
         uRotation = GLES30.glGetUniformLocation(program, "uRotation")
         uMirrorX = GLES30.glGetUniformLocation(program, "uMirrorX")
         uCropScale = GLES30.glGetUniformLocation(program, "uCropScale")
+        uZebra = GLES30.glGetUniformLocation(program, "uZebra")
+        uFocusPeaking = GLES30.glGetUniformLocation(program, "uFocusPeaking")
+        uBypassLook = GLES30.glGetUniformLocation(program, "uBypassLook")
+        uSplitRatio = GLES30.glGetUniformLocation(program, "uSplitRatio")
+        uContrast = GLES30.glGetUniformLocation(program, "uContrast")
+        uSaturation = GLES30.glGetUniformLocation(program, "uSaturation")
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -352,6 +376,7 @@ uniform vec2 uCropScale;
 uniform int uRotation;
 uniform int uMirrorX;
 out vec2 vRawUv;
+out vec2 vScreenUv;
 void main() {
     vec2 centered = (aTex - 0.5) * uCropScale + 0.5;
     if (uMirrorX == 1) centered.x = 1.0 - centered.x;
@@ -366,6 +391,7 @@ void main() {
         rot = centered;
     }
     vRawUv = clamp(rot, 0.0, 1.0);
+    vScreenUv = aTex;
     gl_Position = vec4(aPos, 0.0, 1.0);
 }
 """
@@ -375,6 +401,7 @@ precision highp float;
 precision highp sampler3D;
 
 in vec2 vRawUv;
+in vec2 vScreenUv;
 out vec4 fragColor;
 
 uniform sampler2D uRawTex;
@@ -396,6 +423,12 @@ uniform vec3 uLutMax;
 uniform float uChromaNr;
 uniform float uLumaNr;
 uniform float uExposureGain;
+uniform int uZebra;
+uniform int uFocusPeaking;
+uniform int uBypassLook;
+uniform float uSplitRatio;
+uniform float uContrast;
+uniform float uSaturation;
 
 int cfaIdx(ivec2 p) {
     int phase = ((p.y & 1) << 1) | (p.x & 1);
@@ -500,7 +533,9 @@ void main() {
     }
 
     ivec2 px = ivec2(vRawUv * uRawSize);
-    vec3 recLin = highlightSafeWbRec709(demosaicLinear(px)) * uExposureGain;
+    vec3 rawDem = demosaicLinear(px);
+    float rawPeak = max(rawDem.r, max(rawDem.g, rawDem.b));
+    vec3 recLin = highlightSafeWbRec709(rawDem) * uExposureGain;
 
     // Optional fast live bilateral Chroma/Luminance denoise on linear Rec.709
     if (uChromaNr > 0.02 || uLumaNr > 0.02) {
@@ -530,18 +565,73 @@ void main() {
         recLin = max(vec3(yOut) + cOut, vec3(0.0));
     }
 
-    vec3 mapped = (uToneMapper == 2) ? acesFilmic(recLin)
-                : (uToneMapper == 0) ? agxToneMap(recLin)
-                : clamp(recLin, 0.0, 1.0);
-    vec3 displayRgb = linearToRec709(mapped);
+    // Side-by-side split compare or hold-to-compare bypass
+    bool useBypass = (uBypassLook == 1) || (uSplitRatio > 0.01 && vScreenUv.x < uSplitRatio);
 
-    if (uHasLut == 1 && uLutStrength > 0.001) {
-        vec3 span = max(uLutMax - uLutMin, vec3(0.0001));
-        vec3 coord = clamp((displayRgb - uLutMin) / span, 0.0, 1.0);
-        float scale = (uLutSize - 1.0) / uLutSize;
-        float off = 0.5 / uLutSize;
-        vec3 graded = texture(uCubeLutTex, coord * scale + off).rgb;
-        displayRgb = mix(displayRgb, graded, clamp(uLutStrength, 0.0, 1.0));
+    vec3 displayRgb;
+    if (useBypass) {
+        displayRgb = linearToRec709(clamp(recLin, 0.0, 1.0));
+    } else {
+        vec3 mapped = (uToneMapper == 2) ? acesFilmic(recLin)
+                    : (uToneMapper == 0) ? agxToneMap(recLin)
+                    : clamp(recLin, 0.0, 1.0);
+        displayRgb = linearToRec709(mapped);
+
+        // Universal punchy vivid Rec.709 polish (matches JpegExporter 1:1)
+        vec3 pc = clamp(displayRgb, 0.0, 1.0);
+        vec3 ps = pc * pc * (3.0 - 2.0 * pc);
+        displayRgb = mix(pc, ps, 0.18);
+        float mxC = max(displayRgb.r, max(displayRgb.g, displayRgb.b));
+        float mnC = min(displayRgb.r, min(displayRgb.g, displayRgb.b));
+        float satC = mxC - mnC;
+        float skinMask = (displayRgb.r > displayRgb.g && displayRgb.g > displayRgb.b && (displayRgb.r - displayRgb.b) > 0.02)
+            ? clamp(((displayRgb.r - displayRgb.b) - 0.02) / 0.30, 0.0, 1.0)
+            : 0.0;
+        float vibAmt = 0.22 * clamp(1.0 - satC, 0.0, 1.0) * (1.0 - 0.45 * skinMask);
+        float yVib = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
+        displayRgb = clamp(mix(vec3(yVib), displayRgb, 1.0 + vibAmt), 0.0, 1.0);
+
+        if (uHasLut == 1 && uLutStrength > 0.001) {
+            vec3 span = max(uLutMax - uLutMin, vec3(0.0001));
+            vec3 coord = clamp((displayRgb - uLutMin) / span, 0.0, 1.0);
+            float scale = (uLutSize - 1.0) / uLutSize;
+            float off = 0.5 / uLutSize;
+            vec3 graded = texture(uCubeLutTex, coord * scale + off).rgb;
+            displayRgb = mix(displayRgb, graded, clamp(uLutStrength, 0.0, 1.0));
+        }
+
+        // Rec.709 Contrast & Saturation from 2D Look Drag Pad (matches JPEG export 1:1)
+        float cGain = (uContrast >= 0.0) ? (1.0 + uContrast * 0.75) : (1.0 + uContrast * 0.55);
+        displayRgb = clamp((displayRgb - 0.5) * cGain + 0.5, 0.0, 1.0);
+        float y709 = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
+        displayRgb = clamp(mix(vec3(y709), displayRgb, 1.0 + uSaturation), 0.0, 1.0);
+    }
+
+    // Highlight Zebra Clipping warning (diagonal red/yellow hatch on clipped highlights)
+    if (uZebra == 1 && rawPeak >= 0.98) {
+        float stripe = mod(gl_FragCoord.x + gl_FragCoord.y, 12.0);
+        if (stripe < 5.0) {
+            displayRgb = mix(displayRgb, vec3(1.0, 0.22, 0.16), 0.78);
+        }
+    }
+
+    // Real-time Sobel edge-detection Focus Peaking in yellow
+    if (uFocusPeaking == 1) {
+        float lL = fetchLin(px + ivec2(-2, 0));
+        float lR = fetchLin(px + ivec2(2, 0));
+        float lU = fetchLin(px + ivec2(0, -2));
+        float lD = fetchLin(px + ivec2(0, 2));
+        float gx = lR - lL;
+        float gy = lD - lU;
+        float edge = sqrt(gx * gx + gy * gy);
+        if (edge > 0.14) {
+            displayRgb = mix(displayRgb, vec3(1.0, 0.84, 0.04), clamp((edge - 0.14) * 3.5, 0.35, 0.95));
+        }
+    }
+
+    // Crisp divider line during split compare
+    if (uSplitRatio > 0.01 && abs(vScreenUv.x - uSplitRatio) < 0.003) {
+        displayRgb = vec3(1.0, 0.84, 0.04);
     }
 
     fragColor = vec4(displayRgb, 1.0);

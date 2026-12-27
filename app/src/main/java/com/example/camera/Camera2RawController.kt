@@ -16,6 +16,7 @@ import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import com.example.color.ColorScience
 import com.example.data.OverrideMode
@@ -23,8 +24,10 @@ import com.example.data.SensorSettings
 import com.example.data.VendorTagType
 import com.example.gl.LiveRawFramePacket
 import com.example.raw.CapturedRawFrame
+import com.example.raw.LensShadingData
 import com.example.raw.RawBurstMetadata
 import kotlinx.coroutines.CompletableDeferred
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +44,14 @@ enum class CameraStatus {
     ERROR,
 }
 
+data class LiveHistogramData(
+    val luma: FloatArray,
+    val r: FloatArray,
+    val g: FloatArray,
+    val b: FloatArray,
+    val highlightClipPercent: Float = 0f,
+)
+
 data class CameraUiTelemetry(
     val status: CameraStatus = CameraStatus.IDLE,
     val cameraId: String = "",
@@ -51,6 +62,8 @@ data class CameraUiTelemetry(
     val liveIso: Int = 100,
     val liveZoomRatio: Float = 1.0f,
     val maxZoomRatio: Float = 4.0f,
+    val minFocusDistance: Float = 0f,
+    val afAeLocked: Boolean = false,
     val burstCapturedCount: Int = 0,
     val burstTargetCount: Int = 5,
     val vendorTagStatus: String = "Off",
@@ -85,6 +98,9 @@ class Camera2RawController(private val context: Context) {
     private val _telemetry = MutableStateFlow(CameraUiTelemetry())
     val telemetry: StateFlow<CameraUiTelemetry> = _telemetry.asStateFlow()
 
+    private val _liveHistogram = MutableStateFlow<LiveHistogramData?>(null)
+    val liveHistogram: StateFlow<LiveHistogramData?> = _liveHistogram.asStateFlow()
+
     @Volatile
     private var lastExposureNs: Long = 10_000_000L
 
@@ -96,6 +112,15 @@ class Camera2RawController(private val context: Context) {
 
     @Volatile
     private var activeMaxZoom: Float = 4.0f
+
+    @Volatile
+    private var activeMinFocusDistance: Float = 0f
+
+    @Volatile
+    private var afAeLocked: Boolean = false
+
+    @Volatile
+    private var activeMeteringRect: MeteringRectangle? = null
 
     @Volatile
     private var liveRawPreviewEnabled: Boolean = false
@@ -170,13 +195,21 @@ class Camera2RawController(private val context: Context) {
         }
         currentCharacteristics = chars
         sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        activeMinFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         activeMaxZoom = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 4.0f
         } else {
             chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
         }.coerceAtLeast(1.0f)
         currentZoomRatio = 1.0f
-        _telemetry.value = _telemetry.value.copy(liveZoomRatio = 1.0f, maxZoomRatio = activeMaxZoom)
+        afAeLocked = false
+        activeMeteringRect = null
+        _telemetry.value = _telemetry.value.copy(
+            liveZoomRatio = 1.0f,
+            maxZoomRatio = activeMaxZoom,
+            minFocusDistance = activeMinFocusDistance,
+            afAeLocked = false,
+        )
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val rawSensorSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
@@ -300,8 +333,19 @@ class Camera2RawController(private val context: Context) {
         val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(pSurf)
             if (tapRawStream) addTarget(rawReader!!.surface)
-            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            applyFocusToBuilder(this, currentSettings)
             applyExposureAndWb(this, currentSettings, chars = currentCharacteristics)
+            activeMeteringRect?.let { mr ->
+                if (currentSettings.autoFocusEnabled) {
+                    runCatching { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr)) }
+                }
+                if (currentSettings.autoExposureEnabled) {
+                    runCatching { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr)) }
+                }
+            }
+            if (afAeLocked) {
+                runCatching { set(CaptureRequest.CONTROL_AE_LOCK, true) }
+            }
             applyZoomToBuilder(this, currentZoomRatio)
         }
         if (tapRawStream) {
@@ -359,6 +403,21 @@ class Camera2RawController(private val context: Context) {
         startPreview(device, session)
     }
 
+    private fun applyFocusToBuilder(builder: CaptureRequest.Builder, settings: SensorSettings) {
+        if (settings.autoFocusEnabled || activeMinFocusDistance <= 0f) {
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                if (afAeLocked) CaptureRequest.CONTROL_AF_MODE_AUTO
+                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+            )
+        } else {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            // normalized 0f -> infinity (0 diopters), 1f -> closest macro (activeMinFocusDistance)
+            val diopters = (settings.manualFocusNormalized.coerceIn(0f, 1f) * activeMinFocusDistance)
+            runCatching { builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters) }
+        }
+    }
+
     private fun applyExposureAndWb(
         builder: CaptureRequest.Builder,
         settings: SensorSettings,
@@ -366,12 +425,19 @@ class Camera2RawController(private val context: Context) {
     ) {
         if (settings.autoExposureEnabled) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            val evRange = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val evStep = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+            if (evRange != null && evStep > 0.001f) {
+                val steps = (settings.evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
+                runCatching { builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps) }
+            }
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             val expRange = chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val exp = if (expRange != null) settings.manualShutterNs.coerceIn(expRange.lower, expRange.upper)
-            else settings.manualShutterNs
+            val evMult = 2.0.pow(settings.evBias.toDouble())
+            val rawExp = (settings.manualShutterNs * evMult).toLong()
+            val exp = if (expRange != null) rawExp.coerceIn(expRange.lower, expRange.upper) else rawExp
             val iso = if (isoRange != null) settings.manualIso.coerceIn(isoRange.lower, isoRange.upper)
             else settings.manualIso
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
@@ -389,6 +455,63 @@ class Camera2RawController(private val context: Context) {
                 RggbChannelVector(wb[0], 1.0f, 1.0f, wb[2]),
             )
         }
+    }
+
+    /**
+     * Triggers tap-to-focus & AE metering at normalized viewfinder coordinates [0..1, 0..1].
+     * Optionally locks AF/AE immediately.
+     */
+    fun triggerFocusAt(normX: Float, normY: Float, lockAeAf: Boolean = false) {
+        val chars = currentCharacteristics ?: return
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurf = previewSurface ?: return
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+
+        val nx = normX.coerceIn(0f, 1f)
+        val ny = normY.coerceIn(0f, 1f)
+        val isFront = (lensFacing == CameraCharacteristics.LENS_FACING_FRONT)
+        val mx = if (isFront) 1f - nx else nx
+        val (sx, sy) = when (sensorOrientationDeg) {
+            90 -> ny to (1f - mx)
+            180 -> (1f - mx) to (1f - ny)
+            270 -> (1f - ny) to mx
+            else -> mx to ny
+        }
+        val boxW = (activeArray.width() * 0.14f).toInt().coerceAtLeast(32)
+        val boxH = (activeArray.height() * 0.14f).toInt().coerceAtLeast(32)
+        val cx = (activeArray.left + sx * activeArray.width()).toInt()
+        val cy = (activeArray.top + sy * activeArray.height()).toInt()
+        val left = (cx - boxW / 2).coerceIn(activeArray.left, activeArray.right - boxW)
+        val top = (cy - boxH / 2).coerceIn(activeArray.top, activeArray.bottom - boxH)
+        val rect = MeteringRectangle(left, top, boxW, boxH, MeteringRectangle.METERING_WEIGHT_MAX)
+
+        activeMeteringRect = rect
+        afAeLocked = lockAeAf
+        _telemetry.value = _telemetry.value.copy(afAeLocked = lockAeAf)
+
+        runCatching {
+            val triggerBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(pSurf)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                if (currentSettings.autoExposureEnabled) {
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+                }
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                applyExposureAndWb(this, currentSettings, chars)
+                applyZoomToBuilder(this, currentZoomRatio)
+            }
+            session.capture(triggerBuilder.build(), null, bgHandler)
+            applySettingsToPreview()
+        }
+    }
+
+    fun setAfAeLocked(locked: Boolean) {
+        afAeLocked = locked
+        if (!locked) activeMeteringRect = null
+        _telemetry.value = _telemetry.value.copy(afAeLocked = locked)
+        applySettingsToPreview()
     }
 
     /**
@@ -467,7 +590,26 @@ class Camera2RawController(private val context: Context) {
                 } else {
                     ColorScience.kelvinTintToWbGains(currentSettings.whiteBalanceKelvin, currentSettings.whiteBalanceTint)
                 }
-                val camTo709 = ColorScience.buildCameraToRec709Matrix(meta.colorMatrix1)
+                val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
+                    colorMatrix1 = meta.colorMatrix1,
+                    colorMatrix2 = meta.colorMatrix2,
+                    forwardMatrix1 = meta.forwardMatrix1,
+                    forwardMatrix2 = meta.forwardMatrix2,
+                    illuminant1 = meta.calibrationIlluminant1,
+                    illuminant2 = meta.calibrationIlluminant2,
+                    wbGains = wb,
+                )
+
+                if (currentSettings.histogramEnabled) {
+                    _liveHistogram.value = computeLiveRawHistogram(
+                        rg8 = packed,
+                        width = outW,
+                        height = outH,
+                        cfa = meta.cfaPattern,
+                        bl = meta.blackLevel,
+                        wl = meta.whiteLevel,
+                    )
+                }
 
                 cb(
                     LiveRawFramePacket(
@@ -847,6 +989,14 @@ class Camera2RawController(private val context: Context) {
         val cm2 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)?.let { t ->
             FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
         }
+        val fm1 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)?.let { t ->
+            FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
+        }
+        val fm2 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)?.let { t ->
+            FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
+        }
+        val illum1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 21
+        val illum2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 17
 
         val neutral = if (!settings.autoWhiteBalanceEnabled) {
             val wb = ColorScience.kelvinTintToWbGains(settings.whiteBalanceKelvin, settings.whiteBalanceTint)
@@ -867,6 +1017,44 @@ class Camera2RawController(private val context: Context) {
             }
         }
 
+        val lscData = result?.get(TotalCaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { map ->
+            runCatching {
+                val rows = map.rowCount
+                val cols = map.columnCount
+                if (rows >= 2 && cols >= 2) {
+                    val gains = FloatArray(rows * cols * 4)
+                    map.copyGainFactors(gains, 0)
+                    LensShadingData(rows = rows, cols = cols, gains = gains)
+                } else null
+            }.getOrNull()
+        }
+
+        val noiseModel = result?.get(TotalCaptureResult.SENSOR_NOISE_PROFILE)?.let { pairs ->
+            runCatching {
+                if (pairs.isNotEmpty()) {
+                    var sSum = 0.0
+                    var oSum = 0.0
+                    var count = 0
+                    for (p in pairs) {
+                        val s = p.first
+                        val o = p.second
+                        if (s.isFinite() && o.isFinite() && s >= 0.0 && o >= 0.0) {
+                            sSum += s
+                            oSum += o
+                            count++
+                        }
+                    }
+                    if (count > 0 && (sSum > 0.0 || oSum > 0.0)) {
+                        com.example.raw.SensorNoiseModel(
+                            shotScale = (sSum / count).toFloat().coerceIn(1e-7f, 0.08f),
+                            readOffset = (oSum / count).toFloat().coerceIn(1e-8f, 0.05f),
+                            isCalibratedFromCamera = true,
+                        )
+                    } else null
+                } else null
+            }.getOrNull()
+        } ?: com.example.raw.SensorNoiseModel.forIsoFallback(lastIso)
+
         return RawBurstMetadata(
             width = width,
             height = height,
@@ -877,10 +1065,74 @@ class Camera2RawController(private val context: Context) {
             colorMatrix1 = cm1,
             colorMatrix2 = cm2,
             asShotNeutral = neutral,
+            calibrationIlluminant1 = illum1,
+            calibrationIlluminant2 = illum2,
+            forwardMatrix1 = fm1,
+            forwardMatrix2 = fm2,
             cameraModel = android.os.Build.MODEL ?: "Android RAW",
             exposureTimeNs = lastExposureNs,
             iso = lastIso,
             isSyntheticTestFrame = false,
+            lensShading = lscData,
+            noiseModel = noiseModel,
+        )
+    }
+
+    private fun computeLiveRawHistogram(
+        rg8: ByteArray,
+        width: Int,
+        height: Int,
+        cfa: Int,
+        bl: FloatArray,
+        wl: Float,
+    ): LiveHistogramData {
+        val bins = 32
+        val luma = FloatArray(bins)
+        val rH = FloatArray(bins)
+        val gH = FloatArray(bins)
+        val bH = FloatArray(bins)
+        var clipped = 0
+        var total = 0
+        val step = 6
+        for (y in 0 until height step step) {
+            for (x in 0 until width step step) {
+                val o = (y * width + x) * 2
+                if (o + 1 >= rg8.size) continue
+                val dn = (rg8[o].toInt() and 0xFF) or ((rg8[o + 1].toInt() and 0xFF) shl 8)
+                val phase = ((y and 1) shl 1) or (x and 1)
+                val ch = when (cfa) {
+                    1 -> phase xor 1
+                    2 -> phase xor 2
+                    3 -> phase xor 3
+                    else -> phase
+                }
+                val norm = ((dn - bl[ch]) / (wl - bl[ch]).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val disp = Math.pow(norm.toDouble(), 0.45).toFloat().coerceIn(0f, 1f)
+                val bin = (disp * (bins - 1)).toInt().coerceIn(0, bins - 1)
+                luma[bin] += 1f
+                when (ch) {
+                    0 -> rH[bin] += 1f
+                    3 -> bH[bin] += 1f
+                    else -> gH[bin] += 1f
+                }
+                if (norm >= 0.985f) clipped++
+                total++
+            }
+        }
+        val maxL = luma.maxOrNull()?.coerceAtLeast(1f) ?: 1f
+        val maxC = maxOf(rH.maxOrNull() ?: 1f, gH.maxOrNull() ?: 1f, bH.maxOrNull() ?: 1f).coerceAtLeast(1f)
+        for (i in 0 until bins) {
+            luma[i] /= maxL
+            rH[i] /= maxC
+            gH[i] /= maxC
+            bH[i] /= maxC
+        }
+        return LiveHistogramData(
+            luma = luma,
+            r = rH,
+            g = gH,
+            b = bH,
+            highlightClipPercent = if (total > 0) (clipped * 100f / total) else 0f,
         )
     }
 

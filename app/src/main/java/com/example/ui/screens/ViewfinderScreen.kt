@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.view.TextureView
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -16,6 +15,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -45,12 +46,15 @@ import androidx.compose.material.icons.outlined.HdrStrong
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -58,25 +62,34 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -84,24 +97,29 @@ import com.example.R
 import com.example.camera.Camera2RawController
 import com.example.camera.CameraStatus
 import com.example.camera.CameraUiTelemetry
+import com.example.camera.LiveHistogramData
 import com.example.color.CubeLut3D
 import com.example.color.ImportedLutEntry
 import com.example.data.AspectRatioOption
 import com.example.data.BurstExportFormat
 import com.example.data.CaptureMode
 import com.example.data.ExportMode
+import com.example.data.GridOverlayMode
 import com.example.data.SensorSettings
 import com.example.data.ToneMapperMode
 import com.example.gl.LiveRawGlRenderer
 import com.example.gl.LiveRawGlSurfaceView
 import com.example.gl.LiveRawPreviewParams
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @Composable
 fun ViewfinderScreen(
     cameraController: Camera2RawController,
     telemetry: CameraUiTelemetry,
+    liveHistogram: LiveHistogramData?,
     settings: SensorSettings,
     hasCameraPermission: Boolean,
     hasStackedResult: Boolean,
@@ -112,6 +130,7 @@ fun ViewfinderScreen(
     processingProgress: Float,
     processingLabel: String,
     cameraNotice: String?,
+    volumeShutterTrigger: Int,
     onDismissNotice: () -> Unit,
     onRequestPermission: () -> Unit,
     onSelectCaptureMode: (CaptureMode) -> Unit,
@@ -122,8 +141,20 @@ fun ViewfinderScreen(
     onSetFrameCount: (Int) -> Unit,
     onSetEvStep: (Float) -> Unit,
     onSetBurstExportFormat: (BurstExportFormat) -> Unit,
+    onSetPhotoExportFormat: (BurstExportFormat) -> Unit,
     onSetDefaultExportMode: (ExportMode) -> Unit,
     onSelectAspectRatio: (AspectRatioOption) -> Unit,
+    onSetEvBias: (Float) -> Unit,
+    onSetFocus: (autoOn: Boolean, manualNorm: Float) -> Unit,
+    onToggleFocusPeaking: (Boolean) -> Unit,
+    onToggleZebra: (Boolean) -> Unit,
+    onToggleHistogram: (Boolean) -> Unit,
+    onSetGridMode: (GridOverlayMode) -> Unit,
+    onToggleHorizon: (Boolean) -> Unit,
+    onSetSelfTimer: (Int) -> Unit,
+    onUpdateCorrections: (dpcOn: Boolean, lscOn: Boolean) -> Unit,
+    onSavePreset: (Int) -> Unit,
+    onRecallPreset: (Int) -> Unit,
     onUpdateExposure: (autoOn: Boolean, iso: Int, shutterNs: Long) -> Unit,
     onUpdateWhiteBalance: (autoOn: Boolean, kelvin: Int, tint: Float) -> Unit,
     onBindLiveRawRenderer: (LiveRawGlRenderer?) -> Unit,
@@ -139,12 +170,26 @@ fun ViewfinderScreen(
     onDeleteLut: (ImportedLutEntry) -> Unit,
     onImportCubeLut: () -> Unit,
     onChangeLutStrength: (Float) -> Unit,
+    onChangeLookStyle: (contrast: Float, saturation: Float) -> Unit,
     onOpenStudio: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     var textureRef by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var viewfinderSize by remember { mutableStateOf(IntSize(1, 1)) }
     var activePanel by remember { mutableStateOf(CameraTopPanel.NONE) }
     var zoomExpanded by remember { mutableStateOf(false) }
+
+    // Photo mode pro interactive states
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var holdingBypass by remember { mutableStateOf(false) }
+    var splitCompareActive by remember { mutableStateOf(false) }
+    var splitRatio by remember { mutableFloatStateOf(0.5f) }
+    var shutterFlashAlpha by remember { mutableFloatStateOf(0f) }
+    var countdownSeconds by remember { mutableIntStateOf(0) }
+    var fallbackHistogram by remember { mutableStateOf<LiveHistogramData?>(null) }
 
     val progressAnim by animateFloatAsState(
         targetValue = if (telemetry.status == CameraStatus.CAPTURING_BURST && telemetry.burstTargetCount > 0) {
@@ -156,9 +201,80 @@ fun ViewfinderScreen(
         label = "shutter_progress",
     )
 
-    // Close HDR panel if user switches back to Photo mode
+    val canHardwareCapture = hasCameraPermission && telemetry.status == CameraStatus.PREVIEWING
+
+    fun triggerCaptureNow() {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        scope.launch {
+            shutterFlashAlpha = 0.72f
+            delay(85)
+            shutterFlashAlpha = 0f
+        }
+        if (settings.captureMode == CaptureMode.PHOTO) onShutterPhoto(canHardwareCapture)
+        else onShutterBurst(canHardwareCapture)
+    }
+
+    fun startShutterSequence() {
+        if (isProcessing) return
+        if (countdownSeconds > 0) {
+            countdownSeconds = 0
+            return
+        }
+        val secs = if (settings.captureMode == CaptureMode.PHOTO) settings.selfTimerSeconds else 0
+        if (secs <= 0) {
+            triggerCaptureNow()
+        } else {
+            scope.launch {
+                countdownSeconds = secs
+                while (countdownSeconds > 0) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    delay(1000)
+                    if (countdownSeconds <= 0) return@launch
+                    countdownSeconds -= 1
+                }
+                triggerCaptureNow()
+            }
+        }
+    }
+
+    // Hardware volume-key shutter trigger
+    LaunchedEffect(volumeShutterTrigger) {
+        if (volumeShutterTrigger > 0) {
+            startShutterSequence()
+        }
+    }
+
+    // Sample native Android TextureView when GPU RAW preview is OFF so live histogram always works
+    LaunchedEffect(settings.histogramEnabled, settings.gpuPreviewEnabled, hasCameraPermission) {
+        if (!settings.histogramEnabled || settings.gpuPreviewEnabled || !hasCameraPermission) {
+            fallbackHistogram = null
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val tv = textureViewRef
+            if (tv != null && tv.isAvailable) {
+                runCatching { tv.getBitmap(48, 36) }.getOrNull()?.let { bmp ->
+                    fallbackHistogram = sampleBitmapHistogram(bmp)
+                    bmp.recycle()
+                }
+            }
+            delay(350)
+        }
+    }
+
+    // Auto-hide focus reticle unless AF/AE lock is engaged
+    LaunchedEffect(focusTapOffset, telemetry.afAeLocked) {
+        if (focusTapOffset != null && !telemetry.afAeLocked) {
+            delay(3200)
+            focusTapOffset = null
+        }
+    }
+
     LaunchedEffect(settings.captureMode) {
         if (settings.captureMode != CaptureMode.BURST && activePanel == CameraTopPanel.HDR) {
+            activePanel = CameraTopPanel.NONE
+        }
+        if (settings.captureMode != CaptureMode.PHOTO && activePanel == CameraTopPanel.PHOTO_TOOLS) {
             activePanel = CameraTopPanel.NONE
         }
     }
@@ -192,6 +308,13 @@ fun ViewfinderScreen(
         settings.luminanceDenoiseEnabled,
         settings.luminanceDenoiseStrength,
         settings.aspectRatio,
+        settings.zebraClippingEnabled,
+        settings.focusPeakingEnabled,
+        settings.lookContrast,
+        settings.lookSaturation,
+        holdingBypass,
+        splitCompareActive,
+        splitRatio,
     ) {
         LiveRawPreviewParams(
             toneMapperId = settings.toneMapper.id,
@@ -201,6 +324,12 @@ fun ViewfinderScreen(
             aspectW = settings.aspectRatio.ratioW,
             aspectH = settings.aspectRatio.ratioH,
             exposureGain = 1.0f,
+            zebraEnabled = settings.zebraClippingEnabled,
+            focusPeakingEnabled = settings.focusPeakingEnabled,
+            bypassLook = holdingBypass,
+            splitRatio = if (splitCompareActive && !holdingBypass) splitRatio else 0f,
+            lookContrast = settings.lookContrast,
+            lookSaturation = settings.lookSaturation,
         )
     }
 
@@ -209,7 +338,7 @@ fun ViewfinderScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // 1. Pitch-black Top Bar: HDR (Burst mode) + LUT + NR + GPU + Tonemap
+        // 1. Pitch-black Top Bar: Tools (Photo) / HDR (Burst) + LUT + NR + GPU + Tonemap
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -222,6 +351,14 @@ fun ViewfinderScreen(
             val anyNrActive = settings.temporalDenoiseEnabled ||
                 settings.chromaDenoiseEnabled ||
                 settings.luminanceDenoiseEnabled
+            val anyPhotoToolActive = settings.histogramEnabled ||
+                settings.zebraClippingEnabled ||
+                settings.focusPeakingEnabled ||
+                settings.horizonLevelEnabled ||
+                settings.gridOverlayMode != GridOverlayMode.NONE ||
+                settings.selfTimerSeconds > 0 ||
+                !settings.autoFocusEnabled ||
+                splitCompareActive
 
             if (settings.captureMode == CaptureMode.BURST) {
                 TopBarOptionButton(
@@ -230,10 +367,20 @@ fun ViewfinderScreen(
                     active = activePanel == CameraTopPanel.HDR,
                     testTag = "top_option_hdr",
                     onClick = {
-                        activePanel = if (activePanel == CameraTopPanel.HDR) {
+                        activePanel = if (activePanel == CameraTopPanel.HDR) CameraTopPanel.NONE else CameraTopPanel.HDR
+                    },
+                )
+            } else {
+                TopBarOptionButton(
+                    icon = Icons.Outlined.Tune,
+                    label = stringResource(R.string.top_tools),
+                    active = activePanel == CameraTopPanel.PHOTO_TOOLS || anyPhotoToolActive,
+                    testTag = "top_option_tools",
+                    onClick = {
+                        activePanel = if (activePanel == CameraTopPanel.PHOTO_TOOLS) {
                             CameraTopPanel.NONE
                         } else {
-                            CameraTopPanel.HDR
+                            CameraTopPanel.PHOTO_TOOLS
                         }
                     },
                 )
@@ -253,11 +400,7 @@ fun ViewfinderScreen(
                 active = activePanel == CameraTopPanel.NOISE_REDUCTION || anyNrActive,
                 testTag = "top_option_nr",
                 onClick = {
-                    activePanel = if (activePanel == CameraTopPanel.NOISE_REDUCTION) {
-                        CameraTopPanel.NONE
-                    } else {
-                        CameraTopPanel.NOISE_REDUCTION
-                    }
+                    activePanel = if (activePanel == CameraTopPanel.NOISE_REDUCTION) CameraTopPanel.NONE else CameraTopPanel.NOISE_REDUCTION
                 },
             )
             TopBarOptionButton(
@@ -273,30 +416,64 @@ fun ViewfinderScreen(
                 active = activePanel == CameraTopPanel.TONEMAP,
                 testTag = "top_option_tonemap",
                 onClick = {
-                    activePanel = if (activePanel == CameraTopPanel.TONEMAP) {
-                        CameraTopPanel.NONE
-                    } else {
-                        CameraTopPanel.TONEMAP
-                    }
+                    activePanel = if (activePanel == CameraTopPanel.TONEMAP) CameraTopPanel.NONE else CameraTopPanel.TONEMAP
                 },
             )
         }
 
-        // 2. Central Viewfinder: Native Android Camera2 Preview (default) OR Real RAW -> Rec.709 GPU Preview
+        // 2. Central Viewfinder
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(Color(0xFF0A0A0C)),
+                .background(Color(0xFF0A0A0C))
+                .onSizeChanged { viewfinderSize = it }
+                .pointerInput(hasCameraPermission, settings.gpuPreviewEnabled, activePanel, zoomExpanded) {
+                    detectTapGestures(
+                        onTap = { pos ->
+                            if (activePanel != CameraTopPanel.NONE || zoomExpanded) {
+                                activePanel = CameraTopPanel.NONE
+                                zoomExpanded = false
+                            } else if (hasCameraPermission) {
+                                focusTapOffset = pos
+                                val nx = (pos.x / viewfinderSize.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val ny = (pos.y / viewfinderSize.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                cameraController.triggerFocusAt(nx, ny, lockAeAf = false)
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        },
+                        onLongPress = {
+                            if (settings.gpuPreviewEnabled) {
+                                holdingBypass = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        },
+                        onPress = {
+                            tryAwaitRelease()
+                            holdingBypass = false
+                        },
+                    )
+                }
+                .pointerInput(telemetry.liveZoomRatio) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        if (abs(zoom - 1f) > 0.01f) {
+                            val nextZoom = (telemetry.liveZoomRatio * zoom).coerceIn(1.0f, 2.0f)
+                            cameraController.setZoomRatio(nextZoom)
+                        } else if (focusTapOffset != null && abs(pan.y) > 4f && activePanel == CameraTopPanel.NONE) {
+                            val deltaEv = (-pan.y / 220f)
+                            onSetEvBias((settings.evBias + deltaEv).coerceIn(-3f, 3f))
+                        }
+                    }
+                },
         ) {
             if (hasCameraPermission) {
-                // Keep native TextureView attached so Camera2 previewSurface stays valid during GPU mode switches
                 AndroidView(
                     modifier = Modifier
                         .fillMaxSize()
                         .alpha(if (settings.gpuPreviewEnabled) 0f else 1f),
                     factory = { ctx ->
                         TextureView(ctx).apply {
+                            textureViewRef = this
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
                                     textureRef = surface
@@ -317,7 +494,6 @@ fun ViewfinderScreen(
                     },
                 )
 
-                // Real Camera2 RAW stream -> Rec.709 GPU GLSL preview when GPU icon is ON
                 if (settings.gpuPreviewEnabled) {
                     LiveRawGlSurfaceView(
                         params = liveRawParams,
@@ -333,28 +509,26 @@ fun ViewfinderScreen(
                 }
             }
 
-            // Sensor-crop Aspect Ratio Framing Mask (4:3, 16:9, 3:2, 1:1)
-            AspectRatioCropMask(
-                aspectRatio = settings.aspectRatio,
-                modifier = Modifier.fillMaxSize(),
-            )
+            // Framing Grid, Horizon Level & Sensor-Crop Mask
+            CompositionGridOverlay(mode = settings.gridOverlayMode)
+            HorizonLevelOverlay(enabled = settings.horizonLevelEnabled)
+            AspectRatioCropMask(aspectRatio = settings.aspectRatio)
 
-            // Dismiss open overlay or expanded zoom strip when tapping canvas
-            if (activePanel != CameraTopPanel.NONE || zoomExpanded) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
-                            activePanel = CameraTopPanel.NONE
-                            zoomExpanded = false
-                        },
+            // Tap-to-focus Reticle
+            focusTapOffset?.let { tap ->
+                FocusReticleOverlay(
+                    tapOffsetPx = tap,
+                    evBias = settings.evBias,
+                    afAeLocked = telemetry.afAeLocked,
+                    onToggleLock = {
+                        val nextLock = !telemetry.afAeLocked
+                        cameraController.setAfAeLocked(nextLock)
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    },
                 )
             }
 
-            // Compact top-row badges inside viewfinder: Stream Mode (left) & Aspect Ratio crop pill (right)
+            // Top badges: Stream Mode + Live Histogram (left) | Aspect Ratio (right)
             if (activePanel != CameraTopPanel.HDR) {
                 Row(
                     modifier = Modifier
@@ -362,55 +536,101 @@ fun ViewfinderScreen(
                         .align(Alignment.TopCenter)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0x88000000),
-                        border = BorderStroke(
-                            1.dp,
-                            if (settings.gpuPreviewEnabled) CameraYellow.copy(alpha = 0.55f) else Color(0x28FFFFFF),
-                        ),
-                    ) {
-                        Text(
-                            text = if (settings.gpuPreviewEnabled) "RAW → REC.709" else "ANDROID",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0x88000000),
+                            border = BorderStroke(
+                                1.dp,
+                                if (settings.gpuPreviewEnabled) CameraYellow.copy(alpha = 0.55f) else Color(0x28FFFFFF),
                             ),
-                            color = if (settings.gpuPreviewEnabled) CameraYellow else Color(0xFFD1D1D6),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
+                        ) {
+                            Text(
+                                text = when {
+                                    holdingBypass -> "ORIGINAL REC.709"
+                                    settings.gpuPreviewEnabled -> "RAW → REC.709"
+                                    else -> "ANDROID"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = if (settings.gpuPreviewEnabled || holdingBypass) CameraYellow else Color(0xFFD1D1D6),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                        if (settings.histogramEnabled) {
+                            LiveHistogramWidget(
+                                data = if (settings.gpuPreviewEnabled) liveHistogram else fallbackHistogram,
+                            )
+                        }
                     }
 
-                    // Step 3: On-screen Aspect Ratio Sensor Crop cycler (4:3, 16:9, 3:2, 1:1)
-                    Surface(
-                        onClick = {
-                            val values = AspectRatioOption.entries
-                            val nextIdx = (values.indexOf(settings.aspectRatio) + 1) % values.size
-                            onSelectAspectRatio(values[nextIdx])
-                        },
-                        shape = RoundedCornerShape(50),
-                        color = Color(0x88000000),
-                        border = BorderStroke(1.dp, Color(0x33FFFFFF)),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("aspect_ratio_button"),
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = settings.aspectRatio.label,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                            ),
-                            color = CameraYellow,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                        if (settings.captureMode == CaptureMode.PHOTO && settings.selfTimerSeconds > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = CameraYellow.copy(alpha = 0.22f),
+                                border = BorderStroke(1.dp, CameraYellow),
+                            ) {
+                                Text(
+                                    text = "${settings.selfTimerSeconds}s",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                    color = CameraYellow,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                val values = AspectRatioOption.entries
+                                val nextIdx = (values.indexOf(settings.aspectRatio) + 1) % values.size
+                                onSelectAspectRatio(values[nextIdx])
+                            },
+                            shape = RoundedCornerShape(50),
+                            color = Color(0x88000000),
+                            border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("aspect_ratio_button"),
+                        ) {
+                            Text(
+                                text = settings.aspectRatio.label,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                color = CameraYellow,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
                     }
                 }
             }
 
-            // HDR Burst Overlay opens RIGHT UNDERNEATH the top bar HDR icon
+            // Self-Timer Countdown Overlay
+            if (countdownSeconds > 0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x55000000))
+                        .clickable { countdownSeconds = 0 },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "$countdownSeconds",
+                        style = MaterialTheme.typography.displayLarge.copy(
+                            fontSize = 96.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = CameraYellow,
+                    )
+                }
+            }
+
+            // HDR Burst Overlay opens right underneath top bar
             androidx.compose.animation.AnimatedVisibility(
                 visible = activePanel == CameraTopPanel.HDR,
                 enter = fadeIn() + slideInVertically { -it / 4 },
@@ -429,9 +649,9 @@ fun ViewfinderScreen(
                 )
             }
 
-            // Guidance card when camera permission missing or hardware RAW absent
+            // Permission / No-RAW guidance card
             if ((!hasCameraPermission || telemetry.status == CameraStatus.NO_RAW_SUPPORT) &&
-                activePanel == CameraTopPanel.NONE
+                activePanel == CameraTopPanel.NONE && countdownSeconds == 0
             ) {
                 Box(
                     modifier = Modifier
@@ -464,21 +684,14 @@ fun ViewfinderScreen(
                                 )
                             }
                             Text(
-                                text = if (!hasCameraPermission) {
-                                    stringResource(R.string.camera_permission_title)
-                                } else {
-                                    "Hardware RAW Unavailable"
-                                },
+                                text = if (!hasCameraPermission) stringResource(R.string.camera_permission_title) else "Hardware RAW Unavailable",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = Color.White,
                                 textAlign = TextAlign.Center,
                             )
                             Text(
-                                text = if (!hasCameraPermission) {
-                                    stringResource(R.string.camera_permission_body)
-                                } else {
-                                    "Tap the shutter to test full-res Lossless LJ92 DNG or HDR burst stacking."
-                                },
+                                text = if (!hasCameraPermission) stringResource(R.string.camera_permission_body)
+                                else "Tap the shutter to test full-res Lossless LJ92 DNG, JPEG, or HDR burst stacking.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFB4B4BC),
                                 textAlign = TextAlign.Center,
@@ -486,18 +699,10 @@ fun ViewfinderScreen(
                             if (!hasCameraPermission) {
                                 Button(
                                     onClick = onRequestPermission,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = CameraYellow,
-                                        contentColor = Color.Black,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("grant_camera_permission_button"),
+                                    colors = ButtonDefaults.buttonColors(containerColor = CameraYellow, contentColor = Color.Black),
+                                    modifier = Modifier.fillMaxWidth().testTag("grant_camera_permission_button"),
                                 ) {
-                                    Text(
-                                        text = stringResource(R.string.grant_camera_permission),
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
+                                    Text(stringResource(R.string.grant_camera_permission), fontWeight = FontWeight.SemiBold)
                                 }
                             }
                             OutlinedButton(
@@ -507,22 +712,13 @@ fun ViewfinderScreen(
                                 },
                                 border = BorderStroke(1.dp, Color(0x55FFFFFF)),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("load_test_burst_button"),
+                                modifier = Modifier.fillMaxWidth().testTag("load_test_burst_button"),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.AutoAwesome,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (settings.captureMode == CaptureMode.PHOTO) {
-                                        "Test Lossless LJ92 Photo"
-                                    } else {
-                                        "Test ${settings.frameCount}F HDR Burst"
-                                    },
+                                    if (settings.captureMode == CaptureMode.PHOTO) "Test Photo (${settings.photoExportFormat.label})"
+                                    else "Test ${settings.frameCount}F HDR Burst",
                                 )
                             }
                         }
@@ -530,7 +726,7 @@ fun ViewfinderScreen(
                 }
             }
 
-            // Processing / Save Notice Pill
+            // Processing / Notice Pill
             if (activePanel != CameraTopPanel.HDR) {
                 Column(
                     modifier = Modifier
@@ -549,11 +745,7 @@ fun ViewfinderScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = CameraYellow,
-                                )
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = CameraYellow)
                                 Text(
                                     text = processingLabel.ifBlank { "Processing RAW…" },
                                     style = MaterialTheme.typography.labelSmall,
@@ -583,7 +775,7 @@ fun ViewfinderScreen(
                 }
             }
 
-            // Bottom Overlay Drawer (LUT / NR / Tonemap / Exposure & WB)
+            // Bottom Overlay Drawers (Photo Tools / LUT / NR / Tonemap / Exposure & WB)
             androidx.compose.animation.AnimatedVisibility(
                 visible = activePanel != CameraTopPanel.NONE && activePanel != CameraTopPanel.HDR,
                 enter = fadeIn() + slideInVertically { it / 4 },
@@ -593,19 +785,43 @@ fun ViewfinderScreen(
                     .padding(bottom = 14.dp),
             ) {
                 when (activePanel) {
+                    CameraTopPanel.PHOTO_TOOLS -> PhotoToolsDrawer(
+                        settings = settings,
+                        minFocusDistance = telemetry.minFocusDistance,
+                        splitCompareActive = splitCompareActive,
+                        onSetPhotoExportFormat = onSetPhotoExportFormat,
+                        onSetDefaultExportMode = onSetDefaultExportMode,
+                        onSetEvBias = onSetEvBias,
+                        onSetFocus = onSetFocus,
+                        onToggleFocusPeaking = onToggleFocusPeaking,
+                        onToggleZebra = onToggleZebra,
+                        onToggleHistogram = onToggleHistogram,
+                        onSetGridMode = onSetGridMode,
+                        onToggleHorizon = onToggleHorizon,
+                        onSetSelfTimer = onSetSelfTimer,
+                        onToggleSplitCompare = { splitCompareActive = !splitCompareActive },
+                        onUpdateCorrections = onUpdateCorrections,
+                        onRecallPreset = onRecallPreset,
+                        onSavePreset = onSavePreset,
+                        onClose = { activePanel = CameraTopPanel.NONE },
+                    )
                     CameraTopPanel.LUT -> LutPickerOverlay(
                         importedLuts = importedLuts,
                         activeLutPath = settings.activeCubeLutPath,
                         lutStrength = settings.lutStrength,
+                        lookContrast = settings.lookContrast,
+                        lookSaturation = settings.lookSaturation,
                         gpuPreviewEnabled = settings.gpuPreviewEnabled,
                         onSelectLut = onSelectLut,
                         onDeleteLut = onDeleteLut,
                         onImportCube = onImportCubeLut,
                         onChangeStrength = onChangeLutStrength,
+                        onChangeLookStyle = onChangeLookStyle,
                         onClose = { activePanel = CameraTopPanel.NONE },
                     )
                     CameraTopPanel.NOISE_REDUCTION -> NoiseReductionOverlay(
                         settings = settings,
+                        activeIso = if (settings.autoExposureEnabled) telemetry.liveIso else settings.manualIso,
                         onUpdateNoiseReduction = onUpdateNoiseReduction,
                         onClose = { activePanel = CameraTopPanel.NONE },
                     )
@@ -626,7 +842,7 @@ fun ViewfinderScreen(
                 }
             }
 
-            // Bottom viewfinder controls: AE/M (left) | 1.0x..2.0x Zoom (center) | Settings (right)
+            // Bottom Viewfinder Bar: AE/M (left) | Zoom Pill + Split Slider (center) | Settings (right)
             if (activePanel == CameraTopPanel.NONE || activePanel == CameraTopPanel.HDR) {
                 Column(
                     modifier = Modifier
@@ -636,6 +852,18 @@ fun ViewfinderScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (splitCompareActive && settings.gpuPreviewEnabled) {
+                        Slider(
+                            value = splitRatio,
+                            onValueChange = { splitRatio = it.coerceIn(0.05f, 0.95f) },
+                            colors = SliderDefaults.colors(
+                                thumbColor = CameraYellow,
+                                activeTrackColor = CameraYellow,
+                                inactiveTrackColor = Color(0x55FFFFFF),
+                            ),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("split_compare_slider"),
+                        )
+                    }
                     if (zoomExpanded) {
                         ZoomStepStrip(
                             currentZoom = telemetry.liveZoomRatio,
@@ -645,22 +873,15 @@ fun ViewfinderScreen(
                     }
 
                     Box(modifier = Modifier.fillMaxWidth()) {
-                        // Left: AE / M Exposure + WB/Tint toggle button
                         Surface(
                             onClick = {
                                 zoomExpanded = false
-                                activePanel = if (activePanel == CameraTopPanel.EXPOSURE) {
-                                    CameraTopPanel.NONE
-                                } else {
-                                    CameraTopPanel.EXPOSURE
-                                }
+                                activePanel = if (activePanel == CameraTopPanel.EXPOSURE) CameraTopPanel.NONE else CameraTopPanel.EXPOSURE
                             },
                             shape = CircleShape,
                             color = if (!settings.autoExposureEnabled || !settings.autoWhiteBalanceEnabled) {
                                 CameraYellow.copy(alpha = 0.2f)
-                            } else {
-                                Color(0x73000000)
-                            },
+                            } else Color(0x73000000),
                             border = if (!settings.autoExposureEnabled || !settings.autoWhiteBalanceEnabled) {
                                 BorderStroke(1.dp, CameraYellow)
                             } else null,
@@ -673,16 +894,12 @@ fun ViewfinderScreen(
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
                                     text = if (settings.autoExposureEnabled) "AE" else "M",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                    ),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp),
                                     color = if (settings.autoExposureEnabled) Color.White else CameraYellow,
                                 )
                             }
                         }
 
-                        // Center: Active Zoom Pill (taps to expand 1.0x, 1.1x, ..., 1.9x, 2.0x)
                         val z = telemetry.liveZoomRatio.coerceIn(1.0f, 2.0f)
                         val zLabel = if (abs(z - 1f) < 0.05f) "1x"
                         else if (abs(z - 2f) < 0.05f) "2x"
@@ -690,10 +907,7 @@ fun ViewfinderScreen(
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = Color(0x88000000),
-                            border = BorderStroke(
-                                1.dp,
-                                if (zoomExpanded) CameraYellow else Color(0x28FFFFFF),
-                            ),
+                            border = BorderStroke(1.dp, if (zoomExpanded) CameraYellow else Color(0x28FFFFFF)),
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .minimumInteractiveComponentSize()
@@ -705,23 +919,11 @@ fun ViewfinderScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             ) {
-                                Text(
-                                    text = zLabel,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                    ),
-                                    color = CameraYellow,
-                                )
-                                Text(
-                                    text = if (zoomExpanded) "▾" else "1–2x",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                    color = Color(0xFFD1D1D6),
-                                )
+                                Text(zLabel, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold, fontSize = 13.sp), color = CameraYellow)
+                                Text(if (zoomExpanded) "▾" else "1–2x", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = Color(0xFFD1D1D6))
                             }
                         }
 
-                        // Right: Settings button
                         Surface(
                             onClick = onOpenSettings,
                             shape = CircleShape,
@@ -733,16 +935,16 @@ fun ViewfinderScreen(
                                 .testTag("open_settings_button"),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Settings,
-                                    contentDescription = stringResource(R.string.cd_settings),
-                                    tint = Color.White,
-                                    modifier = Modifier.size(21.dp),
-                                )
+                                Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.cd_settings), tint = Color.White, modifier = Modifier.size(21.dp))
                             }
                         }
                     }
                 }
+            }
+
+            // Crisp white shutter flash pulse on capture
+            if (shutterFlashAlpha > 0f) {
+                Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = shutterFlashAlpha)))
             }
         }
 
@@ -756,10 +958,7 @@ fun ViewfinderScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(32.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                 CaptureMode.entries.forEach { mode ->
                     val selected = settings.captureMode == mode
                     Box(
@@ -786,13 +985,10 @@ fun ViewfinderScreen(
             }
 
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 28.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Left: rounded-square thumbnail of last capture (taps into Studio)
                 Box(
                     modifier = Modifier
                         .size(54.dp)
@@ -814,24 +1010,13 @@ fun ViewfinderScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else {
-                        Icon(
-                            imageVector = Icons.Outlined.PhotoLibrary,
-                            contentDescription = stringResource(R.string.cd_studio),
-                            tint = Color(0xFF9E9EA6),
-                            modifier = Modifier.size(22.dp),
-                        )
+                        Icon(Icons.Outlined.PhotoLibrary, contentDescription = stringResource(R.string.cd_studio), tint = Color(0xFF9E9EA6), modifier = Modifier.size(22.dp))
                     }
                 }
 
-                // Center: Yellow-ringed Shutter Button
-                val canHardwareCapture = hasCameraPermission && telemetry.status == CameraStatus.PREVIEWING
                 val interactionSource = remember { MutableInteractionSource() }
                 val isPressed by interactionSource.collectIsPressedAsState()
-                val scale by animateFloatAsState(
-                    targetValue = if (isPressed) 0.92f else 1f,
-                    animationSpec = spring(),
-                    label = "shutter_scale",
-                )
+                val scale by animateFloatAsState(targetValue = if (isPressed) 0.92f else 1f, animationSpec = spring(), label = "shutter_scale")
 
                 Box(
                     modifier = Modifier
@@ -842,60 +1027,33 @@ fun ViewfinderScreen(
                             interactionSource = interactionSource,
                             indication = null,
                             enabled = !isProcessing,
-                        ) {
-                            if (settings.captureMode == CaptureMode.PHOTO) {
-                                onShutterPhoto(canHardwareCapture)
-                            } else {
-                                onShutterBurst(canHardwareCapture)
-                            }
-                        }
+                        ) { startShutterSequence() }
                         .testTag("shutter_button"),
                     contentAlignment = Alignment.Center,
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val outerStroke = 4.dp.toPx()
-                        drawCircle(
-                            color = Color(0xFFE5E5EA),
-                            radius = size.minDimension / 2f - outerStroke / 2f,
-                            style = Stroke(width = outerStroke),
-                        )
-                        drawCircle(
-                            color = CameraYellow,
-                            radius = size.minDimension / 2f - 10.dp.toPx(),
-                            style = Stroke(width = 2.dp.toPx()),
-                        )
+                        drawCircle(Color(0xFFE5E5EA), radius = size.minDimension / 2f - outerStroke / 2f, style = Stroke(outerStroke))
+                        drawCircle(CameraYellow, radius = size.minDimension / 2f - 10.dp.toPx(), style = Stroke(2.dp.toPx()))
                         if (progressAnim > 0f) {
-                            drawArc(
-                                color = CameraYellow,
-                                startAngle = -90f,
-                                sweepAngle = progressAnim * 360f,
-                                useCenter = false,
-                                style = Stroke(width = outerStroke + 1.dp.toPx(), cap = StrokeCap.Round),
-                            )
+                            drawArc(CameraYellow, -90f, progressAnim * 360f, false, style = Stroke(outerStroke + 1.dp.toPx(), cap = StrokeCap.Round))
                         }
                     }
                     if (settings.captureMode == CaptureMode.BURST) {
-                        Text(
-                            text = "${settings.frameCount}F",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = CameraYellow,
-                        )
+                        Text("${settings.frameCount}F", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = CameraYellow)
                     }
                 }
 
-                // Right: Switch Camera button
                 Surface(
                     onClick = { textureRef?.let { cameraController.switchLens(it, settings) } },
                     enabled = hasCameraPermission,
                     shape = CircleShape,
                     color = Color(0xFF1F1F22),
-                    modifier = Modifier
-                        .size(54.dp)
-                        .testTag("switch_camera_button"),
+                    modifier = Modifier.size(54.dp).testTag("switch_camera_button"),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Outlined.Cameraswitch,
+                            Icons.Outlined.Cameraswitch,
                             contentDescription = stringResource(R.string.cd_switch_camera),
                             tint = if (hasCameraPermission) Color.White else Color(0x66FFFFFF),
                             modifier = Modifier.size(24.dp),
@@ -905,6 +1063,48 @@ fun ViewfinderScreen(
             }
         }
     }
+}
+
+private fun sampleBitmapHistogram(bmp: Bitmap): LiveHistogramData {
+    val bins = 32
+    val luma = FloatArray(bins)
+    val rH = FloatArray(bins)
+    val gH = FloatArray(bins)
+    val bH = FloatArray(bins)
+    var clipped = 0
+    var total = 0
+    val w = bmp.width
+    val h = bmp.height
+    for (y in 0 until h step 2) {
+        for (x in 0 until w step 2) {
+            val px = bmp.getPixel(x, y)
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
+            val l = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
+            luma[(l * (bins - 1)) / 255] += 1f
+            rH[(r * (bins - 1)) / 255] += 1f
+            gH[(g * (bins - 1)) / 255] += 1f
+            bH[(b * (bins - 1)) / 255] += 1f
+            if (r >= 252 || g >= 252 || b >= 252) clipped++
+            total++
+        }
+    }
+    val maxL = luma.maxOrNull()?.coerceAtLeast(1f) ?: 1f
+    val maxC = maxOf(rH.maxOrNull() ?: 1f, gH.maxOrNull() ?: 1f, bH.maxOrNull() ?: 1f).coerceAtLeast(1f)
+    for (i in 0 until bins) {
+        luma[i] /= maxL
+        rH[i] /= maxC
+        gH[i] /= maxC
+        bH[i] /= maxC
+    }
+    return LiveHistogramData(
+        luma = luma,
+        r = rH,
+        g = gH,
+        b = bH,
+        highlightClipPercent = if (total > 0) clipped * 100f / total else 0f,
+    )
 }
 
 @Composable
@@ -925,12 +1125,7 @@ private fun TopBarOptionButton(
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag(testTag),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (active) CameraYellow else Color.White,
-            modifier = Modifier.size(23.dp),
-        )
+        Icon(icon, contentDescription = label, tint = if (active) CameraYellow else Color.White, modifier = Modifier.size(23.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(

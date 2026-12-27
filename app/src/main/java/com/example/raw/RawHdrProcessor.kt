@@ -16,14 +16,17 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Full-Resolution (Zero Pixel Binning) RAW HDR Stacking & Robust Noise Reduction Engine.
+ * Full-Resolution (Zero Pixel Binning) RAW HDR Stacking & Top-Tier Classical NR Engine.
  *
  * Key guarantees:
  *  - ZERO pixel binning: `bayer12Bit` is ALWAYS written at full cropped sensor resolution
  *    (even-aligned aspect-ratio crop preserves exact RGGB/GRBG/GBRG/BGGR CFA phase).
  *  - Streaming O(1)-frame accumulator safely merges up to 30 frames without OOM.
  *  - Highlight-safe White Balance + ColorMatrix -> Rec.709 eliminates pink/magenta highlights.
- *  - Robust Temporal (motion-gated), Chroma (YCbCr bilateral), and Luminance (bilateral) NR.
+ *  - Top-tier 3-engine NR:
+ *      1. Temporal: HDR+ 3-level tiled pyramid + 8×8 2D DCT Wiener merge (SENSOR_NOISE_PROFILE)
+ *      2. Luminance: 3-level undecimated À Trous B3-spline wavelet BayesShrink
+ *      3. Chroma: 5×5 joint-luma bilateral + 3-level À Trous edge-stopping wavelet (leak-free)
  */
 object RawHdrProcessor {
 
@@ -112,92 +115,103 @@ object RawHdrProcessor {
         val motionMaskFull: ByteArray?
         val staticCount: Int
 
+        val activeNoiseModel = metadata.noiseModel ?: SensorNoiseModel.forIsoFallback(refFrameData.iso)
+
         if (frames.size == 1) {
             onProgress(0.45f, "Preserving untouched full-res ${fullW}×${fullH} Bayer CFA…")
             mergedBayer = refLinear
             motionMaskFull = null
             staticCount = totalPx
-        } else {
-            onProgress(0.22f, "Reference #${refIdx + 1} selected · Streaming ${frames.size}-frame HDR stack…")
-            val accumNum = FloatArray(totalPx)
-            val accumDen = FloatArray(totalPx)
-            val minMotionArr = FloatArray(totalPx) { 1f }
-
+        } else if (fullW >= 16 && fullH >= 16) {
             val temporalStrength = if (settings.temporalDenoiseEnabled) {
                 settings.temporalDenoiseStrength.coerceIn(0f, 1f)
             } else 0f
-            // Higher temporal NR widens the soft rejection gate for cleaner static noise averaging
-            val motionThresh = (settings.deghostThreshold * (0.75f + temporalStrength * 0.9f)).coerceIn(0.02f, 0.40f)
+            val nTag = if (activeNoiseModel.isCalibratedFromCamera) "cal" else "ISO${refFrameData.iso}"
+            onProgress(0.20f, "HDR+ pyramid + 2D DCT Wiener (${frames.size}F · $nTag)…")
 
-            // Seed with reference frame
-            for (i in 0 until totalPx) {
-                val rVal = refLinear[i]
-                val wRef = exposureHatWeight(rVal, 1.0f) * 1.45f
-                accumNum[i] = rVal * wRef
-                accumDen[i] = wRef
-            }
+            val refQuadLuma = ProNoiseEngine.buildBayerQuadLuma(refLinear, fullW, fullH)
+            val lumaW = fullW / 2
+            val lumaH = fullH / 2
 
-            // Stream remaining frames ONE AT A TIME into the accumulator (O(1) RAM for up to 30 frames!)
+            val accumDelta = FloatArray(totalPx)
+            val accumHighlightSum = FloatArray(totalPx)
+            val accumHighlightW = FloatArray(totalPx)
+            val minMotionArr = FloatArray(totalPx) { 1f }
+
             for (fIdx in frames.indices) {
                 if (fIdx == refIdx) continue
-                val prog = 0.25f + 0.42f * (fIdx.toFloat() / frames.size.coerceAtLeast(1))
-                onProgress(prog, "Aligning & merging frame ${fIdx + 1}/${frames.size}…")
+                val prog = 0.24f + 0.44f * (fIdx.toFloat() / frames.size.coerceAtLeast(1))
+                onProgress(prog, "Tiled Wiener merge ${fIdx + 1}/${frames.size}…")
 
                 val curFrame = frames[fIdx]
                 val curEv = max(1.0, curFrame.exposureTimeNs.toDouble() * curFrame.iso)
                 val evScale = (refEv / curEv).toFloat()
                 val curLin = unpackCropLinear(curFrame, crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern)
-                val (dx, dy) = estimateBayerShift(refLinear, curLin, fullW, fullH)
+                val curQuadLuma = ProNoiseEngine.buildBayerQuadLuma(curLin, fullW, fullH)
 
-                for (y in 0 until fullH) {
-                    val sy = (y + dy).coerceIn(0, fullH - 1)
-                    val rowOff = y * fullW
-                    val srcRowOff = sy * fullW
-                    for (x in 0 until fullW) {
-                        val idx = rowOff + x
-                        val sx = (x + dx).coerceIn(0, fullW - 1)
-                        val rRaw = refLinear[idx]
-                        val sRaw = curLin[srcRowOff + sx]
-                        val normSample = sRaw * evScale
+                val flow = ProNoiseEngine.estimateTiledBayerFlow(
+                    refLuma = refQuadLuma,
+                    curLuma = curQuadLuma,
+                    lumaW = lumaW,
+                    lumaH = lumaH,
+                    evScale = evScale,
+                    noiseModel = activeNoiseModel,
+                )
 
-                        // Motion detection & soft Hermite de-ghosting against reference luminance
-                        val denom = max(0.09f, rRaw + 0.12f)
-                        val diff = abs(normSample - rRaw) / denom
-                        val t = ((diff - motionThresh) / max(0.02f, motionThresh)).coerceIn(0f, 1f)
-                        val motionStatic = 1f - t * t * (3f - 2f * t)
-                        if (motionStatic < minMotionArr[idx]) minMotionArr[idx] = motionStatic
-
-                        // Hat weighting + highlight rescue from underexposed brackets
-                        val hat = exposureHatWeight(sRaw, evScale)
-                        val hiRescue = if (rRaw >= 0.90f && evScale > 1.25f && sRaw < 0.92f) 3.2f else 1.0f
-                        // Temporal denoise boosts static multi-frame averaging power
-                        val nrGain = if (temporalStrength > 0.01f) {
-                            0.55f + temporalStrength * 1.15f
-                        } else {
-                            if (rRaw >= 0.90f || rRaw <= 0.08f) 1.0f else 0.18f
-                        }
-
-                        val wPx = hat * hiRescue * motionStatic * nrGain
-                        accumNum[idx] += normSample * wPx
-                        accumDen[idx] += wPx
-                    }
-                }
+                ProNoiseEngine.accumulateFrameWienerDct(
+                    refBayer = refLinear,
+                    curBayer = curLin,
+                    fullW = fullW,
+                    fullH = fullH,
+                    evScale = evScale,
+                    flow = flow,
+                    noiseModel = activeNoiseModel,
+                    temporalStrength = temporalStrength,
+                    deghostThreshold = settings.deghostThreshold,
+                    accumDelta = accumDelta,
+                    accumHighlightSum = accumHighlightSum,
+                    accumHighlightW = accumHighlightW,
+                    minMotionArr = minMotionArr,
+                )
             }
 
             mergedBayer = FloatArray(totalPx)
             motionMaskFull = ByteArray(totalPx)
+            val invCount = 1f / frames.size.toFloat()
             var stCount = 0
             for (i in 0 until totalPx) {
-                mergedBayer[i] = accumNum[i] / max(1e-5f, accumDen[i])
+                var v = refLinear[i] + accumDelta[i] * invCount
+                val hw = accumHighlightW[i]
+                if (hw > 1e-4f) {
+                    val hVal = accumHighlightSum[i] / hw
+                    val blend = ((refLinear[i] - 0.89f) / 0.08f).coerceIn(0f, 1f)
+                    v = v * (1f - blend) + hVal * blend
+                }
+                mergedBayer[i] = max(0f, v)
                 val m = minMotionArr[i].coerceIn(0f, 1f)
                 motionMaskFull[i] = (m * 255f).roundToInt().toByte()
-                if (m >= 0.55f) stCount++
+                if (m >= 0.45f) stCount++
             }
             staticCount = stCount
+        } else {
+            mergedBayer = refLinear
+            motionMaskFull = ByteArray(totalPx) { 255.toByte() }
+            staticCount = totalPx
+        }
+
+        // Step 1.5: Apply Dead/Hot-Pixel Correction & Camera2 LensShadingMap gain correction
+        if (settings.deadPixelCorrectionEnabled) {
+            onProgress(0.71f, "Correcting hot & stuck sensor pixels…")
+            correctDeadPixelsInPlace(mergedBayer, fullW, fullH, metadata.cfaPattern)
+        }
+        val lsc = metadata.lensShading
+        if (settings.lensShadingCorrectionEnabled && lsc != null && lsc.rows >= 2 && lsc.cols >= 2) {
+            onProgress(0.73f, "Applying LensShadingMap (${lsc.cols}×${lsc.rows}) correction…")
+            applyLensShadingInPlace(mergedBayer, fullW, fullH, metadata.cfaPattern, lsc)
         }
 
         // Step 2: Re-mosaic merged linear Bayer back to FULL native resolution uint16 container (ZERO binning!)
-        onProgress(0.74f, "Re-mosaicing full-res ${fullW}×${fullH} ${bitDepth}-bit Bayer DNG…")
+        onProgress(0.75f, "Re-mosaicing full-res ${fullW}×${fullH} ${bitDepth}-bit Bayer DNG…")
         val bayer12Bit = remosaicToBayer(mergedBayer, fullW, fullH, metadata)
 
         // Step 3: Build crisp preview RGB buffer (capped at 1440px only for GL display & JPEG speed)
@@ -209,18 +223,28 @@ object RawHdrProcessor {
         val previewRefBayer = if (previewStep == 1) refLinear else downsampleBayerEven(refLinear, fullW, fullH, pW, pH, previewStep)
 
         onProgress(0.84f, "Demosaicing Rec.709 preview & applying Chroma/Luma NR…")
-        val camTo709 = ColorScience.buildCameraToRec709Matrix(metadata.colorMatrix1)
+        val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
+            colorMatrix1 = metadata.colorMatrix1,
+            colorMatrix2 = metadata.colorMatrix2,
+            forwardMatrix1 = metadata.forwardMatrix1,
+            forwardMatrix2 = metadata.forwardMatrix2,
+            illuminant1 = metadata.calibrationIlluminant1,
+            illuminant2 = metadata.calibrationIlluminant2,
+            wbGains = wbGains,
+        )
         val mergedRgb = demosaicToRec709(previewMergedBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
         val baseRgb = demosaicToRec709(previewRefBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
 
-        // Robust YCbCr Chroma + Edge-Preserving Luminance Noise Reduction on demosaiced preview
+        // Multi-scale wavelet Luminance + two-stage leak-free Chroma Noise Reduction
         if (settings.chromaDenoiseEnabled || settings.luminanceDenoiseEnabled) {
-            applyBilateralYcbcrDenoise(
+            onProgress(0.90f, "Wavelet Luma & leak-free Chroma NR…")
+            ProNoiseEngine.applyProYcbcrDenoise(
                 rgb = mergedRgb,
                 w = pW,
                 h = pH,
                 chromaStrength = if (settings.chromaDenoiseEnabled) settings.chromaDenoiseStrength else 0f,
                 lumaStrength = if (settings.luminanceDenoiseEnabled) settings.luminanceDenoiseStrength else 0f,
+                noiseModel = activeNoiseModel,
             )
         }
 
@@ -264,7 +288,7 @@ object RawHdrProcessor {
             staticPixelPercent = (staticCount.toFloat() / totalPx) * 100f,
             estimatedUncompressedBytes = fullW.toLong() * fullH * 2L + 4096L,
             processingTimeMs = elapsedMs,
-            engineLabel = if (NativeRawEngine.isLoaded) "NDK C++ / Full-Res" else "Full-Res HDR / Rec.709",
+            engineLabel = if (NativeRawEngine.isLoaded) "HDR+ DCT · Wavelet · LJ92" else "HDR+ DCT · Wavelet NR",
             bayerWidth = fullW,
             bayerHeight = fullH,
         )
@@ -353,6 +377,92 @@ object RawHdrProcessor {
         return out
     }
 
+    /**
+     * Suppresses isolated hot / dead / stuck pixels using a same-CFA-channel
+     * 4-neighbor median replacement (stride 2 preserves true edges & Bayer parity).
+     */
+    internal fun correctDeadPixelsInPlace(
+        bayer: FloatArray,
+        w: Int,
+        h: Int,
+        cfaPattern: Int,
+    ) {
+        if (w < 6 || h < 6) return
+        val replacements = ArrayList<Pair<Int, Float>>()
+        for (y in 2 until h - 2) {
+            val rowOff = y * w
+            val rowUp = (y - 2) * w
+            val rowDn = (y + 2) * w
+            for (x in 2 until w - 2) {
+                val idx = rowOff + x
+                val c = bayer[idx]
+                val n0 = bayer[rowOff + x - 2]
+                val n1 = bayer[rowOff + x + 2]
+                val n2 = bayer[rowUp + x]
+                val n3 = bayer[rowDn + x]
+                val minN = min(min(n0, n1), min(n2, n3))
+                val maxN = max(max(n0, n1), max(n2, n3))
+                val med = (n0 + n1 + n2 + n3 - minN - maxN) * 0.5f
+                val spread = max(0.06f, (maxN - minN) * 1.4f)
+                // Only replace extreme isolated outliers (hot pixel or dead zero pixel)
+                val isHot = c > maxN + spread && c > med + 0.14f
+                val isDead = c < minN - spread && med > 0.10f && c < 0.015f
+                if (isHot || isDead) {
+                    replacements += idx to med
+                }
+            }
+        }
+        for ((idx, v) in replacements) {
+            bayer[idx] = v
+        }
+    }
+
+    /**
+     * Applies Camera2 LensShadingMap bilinear 4-channel RGGB gain correction
+     * across the full-resolution linear Bayer array to eliminate corner vignetting
+     * and edge color cast.
+     */
+    internal fun applyLensShadingInPlace(
+        bayer: FloatArray,
+        w: Int,
+        h: Int,
+        cfaPattern: Int,
+        lsc: LensShadingData,
+    ) {
+        val rows = lsc.rows
+        val cols = lsc.cols
+        val gains = lsc.gains
+        if (rows < 2 || cols < 2 || gains.size < rows * cols * 4) return
+
+        val maxRow = rows - 1
+        val maxCol = cols - 1
+        val invW = 1f / (w - 1).coerceAtLeast(1)
+        val invH = 1f / (h - 1).coerceAtLeast(1)
+
+        for (y in 0 until h) {
+            val gy = y * invH * maxRow
+            val r0 = gy.toInt().coerceIn(0, maxRow)
+            val r1 = (r0 + 1).coerceAtMost(maxRow)
+            val fy = gy - r0
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val gx = x * invW * maxCol
+                val c0 = gx.toInt().coerceIn(0, maxCol)
+                val c1 = (c0 + 1).coerceAtMost(maxCol)
+                val fx = gx - c0
+                val ch = cfaChannelIndex(x, y, cfaPattern)
+                val g00 = gains[(r0 * cols + c0) * 4 + ch]
+                val g10 = gains[(r0 * cols + c1) * 4 + ch]
+                val g01 = gains[(r1 * cols + c0) * 4 + ch]
+                val g11 = gains[(r1 * cols + c1) * 4 + ch]
+                val top = g00 + (g10 - g00) * fx
+                val bot = g01 + (g11 - g01) * fx
+                val gain = (top + (bot - top) * fy).coerceIn(0.8f, 3.5f)
+                bayer[rowOff + x] = (bayer[rowOff + x] * gain).coerceIn(0f, 1.0f)
+            }
+        }
+    }
+
     private fun remosaicToBayer(
         linearBayer: FloatArray,
         w: Int,
@@ -422,71 +532,24 @@ object RawHdrProcessor {
     }
 
     /**
-     * Edge-preserving bilateral Chroma & Luminance denoiser operating in YCbCr space.
-     * Cleans shadow color speckle aggressively while keeping fine luminance detail crisp.
+     * Delegates to [ProNoiseEngine.applyProYcbcrDenoise] (3-level À Trous wavelet Luminance NR +
+     * 5×5 joint-luma bilateral & 3-level edge-stopping wavelet leak-free Chroma NR).
      */
-    private fun applyBilateralYcbcrDenoise(
+    internal fun applyBilateralYcbcrDenoise(
         rgb: FloatArray,
         w: Int,
         h: Int,
         chromaStrength: Float,
         lumaStrength: Float,
     ) {
-        if (chromaStrength <= 0.01f && lumaStrength <= 0.01f) return
-        val yArr = FloatArray(w * h)
-        val cbArr = FloatArray(w * h)
-        val crArr = FloatArray(w * h)
-
-        for (i in 0 until w * h) {
-            val r = rgb[i * 3]
-            val g = rgb[i * 3 + 1]
-            val b = rgb[i * 3 + 2]
-            val y = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            yArr[i] = y
-            cbArr[i] = b - y
-            crArr[i] = r - y
-        }
-
-        val sigmaY = 0.04f + lumaStrength * 0.14f
-        val sigmaC = 0.06f + chromaStrength * 0.25f
-
-        for (y in 1 until h - 1) {
-            for (x in 1 until w - 1) {
-                val c = y * w + x
-                val y0 = yArr[c]; val cb0 = cbArr[c]; val cr0 = crArr[c]
-                var ySum = y0; var yWSum = 1f
-                var cbSum = cb0; var crSum = cr0; var cWSum = 1f
-
-                for (dy in -1..1) {
-                    for (dx in -1..1) {
-                        if (dx == 0 && dy == 0) continue
-                        val n = (y + dy) * w + (x + dx)
-                        val dY = abs(yArr[n] - y0)
-                        val wY = exp(-(dY * dY) / max(1e-5f, sigmaY * sigmaY))
-                        ySum += yArr[n] * wY
-                        yWSum += wY
-
-                        val dC = abs(cbArr[n] - cb0) + abs(crArr[n] - cr0) + dY * 0.6f
-                        val wC = exp(-(dC * dC) / max(1e-5f, sigmaC * sigmaC))
-                        cbSum += cbArr[n] * wC
-                        crSum += crArr[n] * wC
-                        cWSum += wC
-                    }
-                }
-
-                val yOut = y0 + ((ySum / yWSum) - y0) * (lumaStrength * 0.75f)
-                val cbOut = cb0 + ((cbSum / cWSum) - cb0) * (chromaStrength * 0.92f)
-                val crOut = cr0 + ((crSum / cWSum) - cr0) * (chromaStrength * 0.92f)
-
-                val rOut = max(0f, yOut + crOut)
-                val bOut = max(0f, yOut + cbOut)
-                val gOut = max(0f, (yOut - 0.2126f * rOut - 0.0722f * bOut) / 0.7152f)
-                val o = c * 3
-                rgb[o] = rOut
-                rgb[o + 1] = gOut
-                rgb[o + 2] = bOut
-            }
-        }
+        ProNoiseEngine.applyProYcbcrDenoise(
+            rgb = rgb,
+            w = w,
+            h = h,
+            chromaStrength = chromaStrength,
+            lumaStrength = lumaStrength,
+            noiseModel = null,
+        )
     }
 
     private fun estimateFrameSharpness(

@@ -6,6 +6,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +39,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +49,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -53,6 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.example.R
 import com.example.color.ImportedLutEntry
 import com.example.data.SensorSettings
@@ -69,6 +75,7 @@ enum class CameraTopPanel {
     NOISE_REDUCTION,
     TONEMAP,
     EXPOSURE,
+    PHOTO_TOOLS,
 }
 
 @Composable
@@ -76,11 +83,14 @@ fun LutPickerOverlay(
     importedLuts: List<ImportedLutEntry>,
     activeLutPath: String,
     lutStrength: Float,
+    lookContrast: Float,
+    lookSaturation: Float,
     gpuPreviewEnabled: Boolean,
     onSelectLut: (ImportedLutEntry?) -> Unit,
     onDeleteLut: (ImportedLutEntry) -> Unit,
     onImportCube: () -> Unit,
     onChangeStrength: (Float) -> Unit,
+    onChangeLookStyle: (contrast: Float, saturation: Float) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -283,7 +293,7 @@ fun LutPickerOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 6.dp),
+                        .padding(start = 16.dp, end = if (selectedEntry.isBuiltIn) 16.dp else 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -306,19 +316,216 @@ fun LutPickerOverlay(
                             .weight(1f)
                             .testTag("lut_strength_slider"),
                     )
-                    IconButton(
-                        onClick = { onDeleteLut(selectedEntry) },
-                        modifier = Modifier.testTag("delete_selected_lut_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Remove LUT",
-                            tint = Color(0xFFEF4444),
-                            modifier = Modifier.size(20.dp),
-                        )
+                    if (!selectedEntry.isBuiltIn) {
+                        IconButton(
+                            onClick = { onDeleteLut(selectedEntry) },
+                            modifier = Modifier.testTag("delete_selected_lut_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Remove LUT",
+                                tint = Color(0xFFEF4444),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 }
             }
+
+            // 2D Drag Pad for live Contrast (Y-axis) x Saturation (X-axis)
+            LookStyleDragPad(
+                contrast = lookContrast,
+                saturation = lookSaturation,
+                onChange = onChangeLookStyle,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Interactive 2D Contrast (Y-axis) × Saturation (X-axis) drag pad styled like modern flagship cameras.
+ * Live on GPU RAW → Rec.709 preview and baked into exported 8-bit Rec.709 JPEG (DNG stays untouched).
+ */
+@Composable
+private fun LookStyleDragPad(
+    contrast: Float,
+    saturation: Float,
+    onChange: (contrast: Float, saturation: Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cPct = (contrast * 100f).roundToInt()
+    val sPct = (saturation * 100f).roundToInt()
+    val isModified = abs(contrast) > 0.01f || abs(saturation) > 0.01f
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Contrast & Saturation",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White,
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isModified) CameraYellow.copy(alpha = 0.16f) else Color(0x22FFFFFF),
+                ) {
+                    val cStr = if (cPct > 0) "+$cPct" else "$cPct"
+                    val sStr = if (sPct > 0) "+$sPct" else "$sPct"
+                    Text(
+                        text = "C $cStr · S $sStr",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = if (isModified) CameraYellow else Color(0xFFB0B0B6),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (isModified) {
+                Text(
+                    text = "Reset",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = CameraYellow,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onChange(0f, 0f) }
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .testTag("reset_look_pad_button"),
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(136.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF161619))
+                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                .pointerInput(Unit) {
+                    detectTapGestures { pos ->
+                        val w = size.width.coerceAtLeast(1).toFloat()
+                        val h = size.height.coerceAtLeast(1).toFloat()
+                        val sat = ((pos.x / w) * 2f - 1f).coerceIn(-1f, 1f)
+                        val con = (1f - (pos.y / h) * 2f).coerceIn(-1f, 1f)
+                        onChange(con, sat)
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, _ ->
+                        change.consume()
+                        val w = size.width.coerceAtLeast(1).toFloat()
+                        val h = size.height.coerceAtLeast(1).toFloat()
+                        val sat = ((change.position.x / w) * 2f - 1f).coerceIn(-1f, 1f)
+                        val con = (1f - (change.position.y / h) * 2f).coerceIn(-1f, 1f)
+                        onChange(con, sat)
+                    }
+                }
+                .testTag("look_style_drag_pad"),
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+
+                // Subtle dot-matrix grid (7 cols x 5 rows)
+                val cols = 7
+                val rows = 5
+                for (r in 1 until rows) {
+                    val py = h * r / rows
+                    for (c in 1 until cols) {
+                        val px = w * c / cols
+                        drawCircle(
+                            color = Color(0x28FFFFFF),
+                            radius = 1.6.dp.toPx(),
+                            center = Offset(px, py),
+                        )
+                    }
+                }
+
+                // Hairline center crosshairs
+                drawLine(Color(0x38FFFFFF), Offset(w / 2f, 0f), Offset(w / 2f, h), 1.dp.toPx())
+                drawLine(Color(0x38FFFFFF), Offset(0f, h / 2f), Offset(w, h / 2f), 1.dp.toPx())
+
+                // Draggable puck position: X = saturation (-1..+1), Y = -contrast (+1 at top)
+                val px = ((saturation + 1f) * 0.5f * w).coerceIn(14.dp.toPx(), w - 14.dp.toPx())
+                val py = ((1f - contrast) * 0.5f * h).coerceIn(14.dp.toPx(), h - 14.dp.toPx())
+
+                // Subtle tether to origin when adjusted
+                if (isModified) {
+                    drawLine(
+                        color = CameraYellow.copy(alpha = 0.45f),
+                        start = Offset(w / 2f, h / 2f),
+                        end = Offset(px, py),
+                        strokeWidth = 1.5.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
+
+                // Outer glow + solid yellow puck with crisp inner dot
+                drawCircle(
+                    color = CameraYellow.copy(alpha = 0.24f),
+                    radius = 16.dp.toPx(),
+                    center = Offset(px, py),
+                )
+                drawCircle(
+                    color = CameraYellow,
+                    radius = 10.dp.toPx(),
+                    center = Offset(px, py),
+                )
+                drawCircle(
+                    color = Color.Black,
+                    radius = 3.5.dp.toPx(),
+                    center = Offset(px, py),
+                )
+            }
+
+            // Axis micro-labels
+            Text(
+                text = "CONTRAST +",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                color = Color(0x88FFFFFF),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 5.dp),
+            )
+            Text(
+                text = "SOFT",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                color = Color(0x88FFFFFF),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 5.dp),
+            )
+            Text(
+                text = "MUTED",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                color = Color(0x88FFFFFF),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 8.dp),
+            )
+            Text(
+                text = "VIVID",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                color = Color(0x88FFFFFF),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 8.dp),
+            )
         }
     }
 }
@@ -326,6 +533,7 @@ fun LutPickerOverlay(
 @Composable
 fun NoiseReductionOverlay(
     settings: SensorSettings,
+    activeIso: Int,
     onUpdateNoiseReduction: (
         temporalOn: Boolean,
         temporalAmt: Float,
@@ -337,6 +545,7 @@ fun NoiseReductionOverlay(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val photoPlan = remember(activeIso) { com.example.raw.SmartPhotoNrPolicy.forIso(activeIso) }
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -354,11 +563,30 @@ fun NoiseReductionOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = stringResource(R.string.panel_nr_title),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = Color.White,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.panel_nr_title),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White,
+                    )
+                    if (settings.captureMode == com.example.data.CaptureMode.PHOTO) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = CameraYellow.copy(alpha = 0.16f),
+                            modifier = Modifier.testTag("smart_photo_nr_pill"),
+                        ) {
+                            Text(
+                                text = photoPlan.summaryLabel(),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = CameraYellow,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
                 IconButton(
                     onClick = onClose,
                     modifier = Modifier.testTag("close_nr_panel"),
@@ -374,7 +602,7 @@ fun NoiseReductionOverlay(
 
             NoiseControlRow(
                 title = "Temporal Denoise",
-                subtitle = "Multi-frame motion-gated suppression",
+                subtitle = "HDR+ tiled pyramid & 2D DCT Wiener",
                 enabled = settings.temporalDenoiseEnabled,
                 strength = settings.temporalDenoiseStrength,
                 testTagPrefix = "nr_temporal",
@@ -395,7 +623,7 @@ fun NoiseReductionOverlay(
             )
             NoiseControlRow(
                 title = "Chroma Denoise",
-                subtitle = "Color-speckle reduction in YCbCr",
+                subtitle = "Leak-free bilateral + wavelet YCbCr",
                 enabled = settings.chromaDenoiseEnabled,
                 strength = settings.chromaDenoiseStrength,
                 testTagPrefix = "nr_chroma",
@@ -416,7 +644,7 @@ fun NoiseReductionOverlay(
             )
             NoiseControlRow(
                 title = "Luminance Denoise",
-                subtitle = "Edge-preserving grain smoothing",
+                subtitle = "3-level À Trous wavelet BayesShrink",
                 enabled = settings.luminanceDenoiseEnabled,
                 strength = settings.luminanceDenoiseStrength,
                 testTagPrefix = "nr_luma",

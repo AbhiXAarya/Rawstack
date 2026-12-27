@@ -37,7 +37,7 @@ object JpegExporter {
         stacked: StackedHdrResult,
         settings: SensorSettings,
         activeLut: CubeLut3D?,
-        quality: Int = 98,
+        quality: Int = 100,
     ): Result<JpegExportResult> = runCatching {
         val w = stacked.width
         val h = stacked.height
@@ -52,9 +52,15 @@ object JpegExporter {
             val mg = ColorScience.toneMapChannel(rgb[idx + 1], settings.toneMapper)
             val mb = ColorScience.toneMapChannel(rgb[idx + 2], settings.toneMapper)
 
-            var rOut = ColorScience.linearToSrgb(mr)
-            var gOut = ColorScience.linearToSrgb(mg)
-            var bOut = ColorScience.linearToSrgb(mb)
+            var rOut = ColorScience.linearToRec709(mr)
+            var gOut = ColorScience.linearToRec709(mg)
+            var bOut = ColorScience.linearToRec709(mb)
+
+            // Universal punchy vivid Rec.709 polish (skin-safe vibrance + subtle S-curve)
+            val (vr, vg, vb) = ColorScience.applyPunchyVividLook(rOut, gOut, bOut)
+            rOut = vr
+            gOut = vg
+            bOut = vb
 
             if (useLut && activeLut != null) {
                 val (lr, lg, lb) = sampleLut(activeLut, rOut, gOut, bOut)
@@ -63,10 +69,17 @@ object JpegExporter {
                 bOut += (lb - bOut) * lutMix
             }
 
+            // Apply 2D Look Drag Pad Contrast & Saturation identically to RAW -> Rec.709 GPU preview
+            val (cr, cg, cb) = ColorScience.applyLookContrastSaturation(
+                rOut, gOut, bOut,
+                settings.lookContrast,
+                settings.lookSaturation,
+            )
+
             pixels[i] = Color.rgb(
-                (rOut * 255f).roundToInt().coerceIn(0, 255),
-                (gOut * 255f).roundToInt().coerceIn(0, 255),
-                (bOut * 255f).roundToInt().coerceIn(0, 255),
+                (cr * 255f).roundToInt().coerceIn(0, 255),
+                (cg * 255f).roundToInt().coerceIn(0, 255),
+                (cb * 255f).roundToInt().coerceIn(0, 255),
             )
         }
 
@@ -74,7 +87,7 @@ object JpegExporter {
         bmp.setPixels(pixels, 0, w, 0, 0, w, h)
 
         val baos = ByteArrayOutputStream(w * h)
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(85, 100), baos)
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(90, 100), baos)
         val bytes = baos.toByteArray()
         bmp.recycle()
 

@@ -20,6 +20,18 @@ object ColorScience {
          0.0556434f, -0.2040259f,  1.0572252f,
     )
 
+    // Bradford chromatic adaptation matrix from D50 PCS (DNG ForwardMatrix) -> D65 (Rec.709)
+    private val BRADFORD_D50_TO_D65 = floatArrayOf(
+         0.9555766f, -0.0230393f,  0.0631636f,
+        -0.0282895f,  1.0099416f,  0.0210077f,
+         0.0122982f, -0.0204830f,  1.3299098f,
+    )
+
+    // Target chroma separation baseline for universal cross-device saturation parity.
+    // Identity == 1.0; well-saturated flagship smartphone Rec.709 matrices typically sit ~1.30–1.55.
+    private const val TARGET_MATRIX_CHROMA_GAIN = 1.32f
+    private const val MAX_MATRIX_CHROMA_BOOST = 1.85f
+
     /**
      * Converts correlated color temperature (2500K–9000K) and green↔magenta tint (-50..+50)
      * into linear RGB white-balance channel multipliers normalized so G = 1.0.
@@ -77,23 +89,145 @@ object ColorScience {
     }
 
     /**
-     * Derives a normalized camera-RGB -> linear Rec.709 3x3 row-major matrix from DNG ColorMatrix1.
-     * Falls back cleanly to identity if ColorMatrix1 is degenerate/singular.
+     * Backward-compatible single-matrix entry point upgraded with automatic saturation normalization.
      */
-    fun buildCameraToRec709Matrix(colorMatrix1: FloatArray): FloatArray {
-        if (colorMatrix1.size < 9) return identity3x3()
-        val invCm = invert3x3(colorMatrix1) ?: return identity3x3()
-        val product = mul3x3(XYZ_TO_REC709, invCm)
-        // Row-normalize so neutral [1,1,1] stays perfectly neutral (prevents pink/green cast!)
+    fun buildCameraToRec709Matrix(colorMatrix1: FloatArray): FloatArray =
+        buildUniversalCameraToRec709Matrix(
+            colorMatrix1 = colorMatrix1,
+            colorMatrix2 = null,
+            forwardMatrix1 = null,
+            forwardMatrix2 = null,
+            illuminant1 = 21,
+            illuminant2 = 17,
+            wbGains = floatArrayOf(1.5f, 1.0f, 1.5f),
+        )
+
+    /**
+     * Universal dual-illuminant Camera-RGB -> Linear Rec.709 (D65) converter:
+     *  1. Mired-interpolates `ForwardMatrix1/2` (adapted D50 -> D65 via Bradford) when present,
+     *     otherwise mired-interpolates `ColorMatrix1/2` based on estimated shot CCT.
+     *  2. Row-normalizes so neutral [1,1,1] stays perfectly neutral (prevents pink/green cast).
+     *  3. Automatically boosts weak/desaturated device matrices up toward a common chroma-gain
+     *     baseline so flat phones match well-saturated phones without oversaturating vivid ones.
+     */
+    fun buildUniversalCameraToRec709Matrix(
+        colorMatrix1: FloatArray,
+        colorMatrix2: FloatArray? = null,
+        forwardMatrix1: FloatArray? = null,
+        forwardMatrix2: FloatArray? = null,
+        illuminant1: Int = 21,
+        illuminant2: Int = 17,
+        wbGains: FloatArray = floatArrayOf(1.5f, 1.0f, 1.5f),
+    ): FloatArray {
+        val cct = estimateCctFromWbGains(wbGains)
+        val t1 = illuminantToKelvin(illuminant1)
+        val t2 = illuminantToKelvin(illuminant2)
+
+        val rawProduct: FloatArray = when {
+            forwardMatrix1 != null && forwardMatrix1.size >= 9 -> {
+                val fm = if (forwardMatrix2 != null && forwardMatrix2.size >= 9) {
+                    interpolateMired3x3(forwardMatrix1, forwardMatrix2, t1, t2, cct)
+                } else {
+                    forwardMatrix1
+                }
+                val fmD65 = mul3x3(BRADFORD_D50_TO_D65, fm)
+                mul3x3(XYZ_TO_REC709, fmD65)
+            }
+            colorMatrix1.size >= 9 -> {
+                val cm = if (colorMatrix2 != null && colorMatrix2.size >= 9) {
+                    interpolateMired3x3(colorMatrix1, colorMatrix2, t1, t2, cct)
+                } else {
+                    colorMatrix1
+                }
+                val invCm = invert3x3(cm) ?: return normalizeMatrixSaturation(identity3x3())
+                mul3x3(XYZ_TO_REC709, invCm)
+            }
+            else -> identity3x3()
+        }
+
+        // Row-normalize so neutral [1,1,1] stays perfectly neutral (zero pink/green cast)
+        val normalized = FloatArray(9)
+        for (row in 0 until 3) {
+            val sum = rawProduct[row * 3] + rawProduct[row * 3 + 1] + rawProduct[row * 3 + 2]
+            if (!sum.isFinite() || abs(sum) < 0.05f) return normalizeMatrixSaturation(identity3x3())
+            normalized[row * 3 + 0] = rawProduct[row * 3 + 0] / sum
+            normalized[row * 3 + 1] = rawProduct[row * 3 + 1] / sum
+            normalized[row * 3 + 2] = rawProduct[row * 3 + 2] / sum
+        }
+        return normalizeMatrixSaturation(normalized)
+    }
+
+    /**
+     * Measures a row-normalized 3×3 matrix's chroma separation strength (identity == 1.0).
+     */
+    fun measureMatrixChromaGain(m: FloatArray): Float {
+        if (m.size < 9) return 1f
+        var energy = 0f
+        for (row in 0 until 3) {
+            val r0 = m[row * 3 + 0] - (1f / 3f)
+            val r1 = m[row * 3 + 1] - (1f / 3f)
+            val r2 = m[row * 3 + 2] - (1f / 3f)
+            energy += r0 * r0 + r1 * r1 + r2 * r2
+        }
+        return kotlin.math.sqrt(max(0f, energy * 0.5f))
+    }
+
+    /**
+     * Normalizes weak/desaturated camera matrices up to [TARGET_MATRIX_CHROMA_GAIN] while leaving
+     * neutral whites strictly invariant and never boosting already-vivid matrices.
+     */
+    internal fun normalizeMatrixSaturation(m: FloatArray): FloatArray {
+        val currentGain = measureMatrixChromaGain(m)
+        if (!currentGain.isFinite() || currentGain < 0.15f) return m.copyOf(9)
+        if (currentGain >= TARGET_MATRIX_CHROMA_GAIN) return m.copyOf(9)
+        val scale = (TARGET_MATRIX_CHROMA_GAIN / currentGain).coerceIn(1.0f, MAX_MATRIX_CHROMA_BOOST)
         val out = FloatArray(9)
         for (row in 0 until 3) {
-            val sum = product[row * 3] + product[row * 3 + 1] + product[row * 3 + 2]
-            if (!sum.isFinite() || abs(sum) < 0.05f) return identity3x3()
-            out[row * 3 + 0] = product[row * 3 + 0] / sum
-            out[row * 3 + 1] = product[row * 3 + 1] / sum
-            out[row * 3 + 2] = product[row * 3 + 2] / sum
+            val off = row * 3
+            val mean = (m[off] + m[off + 1] + m[off + 2]) / 3f
+            out[off + 0] = mean + (m[off + 0] - mean) * scale
+            out[off + 1] = mean + (m[off + 1] - mean) * scale
+            out[off + 2] = mean + (m[off + 2] - mean) * scale
         }
         return out
+    }
+
+    private fun illuminantToKelvin(code: Int): Float = when (code) {
+        17 -> 2856f // Standard A (Tungsten)
+        18 -> 4874f // Standard B
+        19 -> 6774f // Standard C
+        20 -> 5503f // D55
+        21 -> 6504f // D65
+        22 -> 7504f // D75
+        23 -> 5003f // D50
+        24 -> 3200f // ISO Studio Tungsten
+        2 -> 4200f  // Fluorescent
+        3 -> 2850f  // Tungsten
+        else -> 5500f
+    }
+
+    private fun estimateCctFromWbGains(wbGains: FloatArray): Float {
+        if (wbGains.size < 3) return 5500f
+        val r = wbGains[0].coerceAtLeast(0.2f)
+        val b = wbGains[2].coerceAtLeast(0.2f)
+        val ratio = (b / r).coerceIn(0.35f, 2.8f)
+        return (5500f * ratio.pow(0.72f)).coerceIn(2500f, 9000f)
+    }
+
+    private fun interpolateMired3x3(
+        m1: FloatArray,
+        m2: FloatArray,
+        t1K: Float,
+        t2K: Float,
+        cctK: Float,
+    ): FloatArray {
+        val inv1 = 1e6f / t1K.coerceIn(2000f, 12000f)
+        val inv2 = 1e6f / t2K.coerceIn(2000f, 12000f)
+        val denom = inv2 - inv1
+        if (abs(denom) < 1f) return m1
+        val g = ((1e6f / cctK.coerceIn(2000f, 12000f)) - inv1) / denom
+        val t = g.coerceIn(0f, 1f)
+        return FloatArray(9) { i -> m1[i] * (1f - t) + m2[i] * t }
     }
 
     /**
@@ -161,6 +295,66 @@ object ColorScience {
     fun linearToSrgb(c: Float): Float {
         val cl = c.coerceIn(0f, 1f)
         return if (cl <= 0.0031308f) cl * 12.92f else 1.055f * cl.pow(1f / 2.4f) - 0.055f
+    }
+
+    /**
+     * Applies Rec.709 perceptual Contrast (-1..+1) and Saturation (-1..+1) identically
+     * to the LiveRawGlRenderer GLSL shader so exported 8-bit Rec.709 JPEGs match preview 1:1.
+     */
+    fun applyLookContrastSaturation(
+        r: Float,
+        g: Float,
+        b: Float,
+        contrast: Float,
+        saturation: Float,
+    ): Triple<Float, Float, Float> {
+        val cClamped = contrast.coerceIn(-1f, 1f)
+        val sClamped = saturation.coerceIn(-1f, 1f)
+        val cGain = if (cClamped >= 0f) 1f + cClamped * 0.75f else 1f + cClamped * 0.55f
+        val cr = ((r - 0.5f) * cGain + 0.5f).coerceIn(0f, 1f)
+        val cg = ((g - 0.5f) * cGain + 0.5f).coerceIn(0f, 1f)
+        val cb = ((b - 0.5f) * cGain + 0.5f).coerceIn(0f, 1f)
+
+        val luma = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb
+        val sGain = 1f + sClamped
+        return Triple(
+            (luma + (cr - luma) * sGain).coerceIn(0f, 1f),
+            (luma + (cg - luma) * sGain).coerceIn(0f, 1f),
+            (luma + (cb - luma) * sGain).coerceIn(0f, 1f),
+        )
+    }
+
+    /**
+     * Baseline vivid, punchyRec.709 polish matched 1:1 with the GLSL shader in LiveRawGlRenderer:
+     *  - Subtle highlight-safe S-curve micro-punch (0.18 blend) for crisp flagship depth.
+     *  - Skin-safe perceptual vibrance (+0.20 on muted colors, tapered on already-saturated tones
+     *    and gentler near warm orange/red skin hues so faces stay natural).
+     */
+    fun applyPunchyVividLook(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
+        fun softPunch(x: Float): Float {
+            val c = x.coerceIn(0f, 1f)
+            val s = c * c * (3f - 2f * c)
+            return c + (s - c) * 0.18f
+        }
+        val pr = softPunch(r)
+        val pg = softPunch(g)
+        val pb = softPunch(b)
+
+        val mx = max(pr, max(pg, pb))
+        val mn = min(pr, min(pg, pb))
+        val sat = mx - mn
+        // Skin-tone protection: reduce vibrance boost slightly when R > G > B
+        val skinMask = if (pr > pg && pg > pb && (pr - pb) > 0.02f) {
+            (((pr - pb) - 0.02f) / 0.30f).coerceIn(0f, 1f)
+        } else 0f
+        val vibranceAmt = 0.22f * (1f - sat).coerceIn(0f, 1f) * (1f - 0.45f * skinMask)
+        val luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
+        val gain = 1f + vibranceAmt
+        return Triple(
+            (luma + (pr - luma) * gain).coerceIn(0f, 1f),
+            (luma + (pg - luma) * gain).coerceIn(0f, 1f),
+            (luma + (pb - luma) * gain).coerceIn(0f, 1f),
+        )
     }
 
     fun identity3x3(): FloatArray = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)

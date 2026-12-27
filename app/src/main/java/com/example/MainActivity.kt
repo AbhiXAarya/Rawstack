@@ -3,6 +3,7 @@ package com.example
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -10,6 +11,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -28,6 +30,18 @@ import com.example.ui.theme.RawStackHdrTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val volumeShutterTrigger = mutableIntStateOf(0)
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
+            viewModel.currentScreen.value == AppScreen.CAMERA &&
+            event?.repeatCount == 0
+        ) {
+            volumeShutterTrigger.intValue += 1
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,11 +52,13 @@ class MainActivity : ComponentActivity() {
                 val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
                 val settings by viewModel.settings.collectAsStateWithLifecycle()
                 val telemetry by viewModel.cameraTelemetry.collectAsStateWithLifecycle()
+                val liveHistogram by viewModel.liveHistogram.collectAsStateWithLifecycle()
                 val studioState by viewModel.studioState.collectAsStateWithLifecycle()
                 val deviceCaps by viewModel.deviceCapabilities.collectAsStateWithLifecycle()
                 val importedLuts by viewModel.importedLuts.collectAsStateWithLifecycle()
                 val lastThumbnail by viewModel.lastThumbnail.collectAsStateWithLifecycle()
                 val cameraNotice by viewModel.cameraNotice.collectAsStateWithLifecycle()
+                val volTrigger by volumeShutterTrigger
 
                 var hasCameraPermission by remember {
                     mutableStateOf(
@@ -77,6 +93,7 @@ class MainActivity : ComponentActivity() {
                     AppScreen.CAMERA -> ViewfinderScreen(
                         cameraController = viewModel.cameraController,
                         telemetry = telemetry,
+                        liveHistogram = liveHistogram,
                         settings = settings,
                         hasCameraPermission = hasCameraPermission,
                         hasStackedResult = studioState.stackedResult != null,
@@ -87,6 +104,7 @@ class MainActivity : ComponentActivity() {
                         processingProgress = studioState.processingProgress,
                         processingLabel = studioState.processingLabel,
                         cameraNotice = cameraNotice,
+                        volumeShutterTrigger = volTrigger,
                         onDismissNotice = { viewModel.clearCameraNotice() },
                         onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                         onSelectCaptureMode = { viewModel.setCaptureMode(it) },
@@ -97,8 +115,20 @@ class MainActivity : ComponentActivity() {
                         onSetFrameCount = { viewModel.setFrameCount(it) },
                         onSetEvStep = { viewModel.setEvStep(it) },
                         onSetBurstExportFormat = { viewModel.setBurstExportFormat(it) },
+                        onSetPhotoExportFormat = { viewModel.setPhotoExportFormat(it) },
                         onSetDefaultExportMode = { viewModel.setDefaultExportMode(it) },
                         onSelectAspectRatio = { viewModel.setAspectRatio(it) },
+                        onSetEvBias = { viewModel.setEvBias(it) },
+                        onSetFocus = { autoOn, norm -> viewModel.updateFocus(autoOn, norm) },
+                        onToggleFocusPeaking = { viewModel.setFocusPeaking(it) },
+                        onToggleZebra = { viewModel.setZebraClipping(it) },
+                        onToggleHistogram = { viewModel.setHistogramEnabled(it) },
+                        onSetGridMode = { viewModel.setGridOverlayMode(it) },
+                        onToggleHorizon = { viewModel.setHorizonLevelEnabled(it) },
+                        onSetSelfTimer = { viewModel.setSelfTimerSeconds(it) },
+                        onUpdateCorrections = { dpc, lsc -> viewModel.updateImageCorrections(dpc, lsc) },
+                        onSavePreset = { slot -> viewModel.savePreset(slot) },
+                        onRecallPreset = { slot -> viewModel.recallPreset(slot) },
                         onUpdateExposure = { autoOn, iso, shutterNs ->
                             viewModel.updateExposure(autoOn, iso, shutterNs)
                         },
@@ -113,6 +143,7 @@ class MainActivity : ComponentActivity() {
                         onDeleteLut = { viewModel.deleteImportedLut(it) },
                         onImportCubeLut = { cubePicker.launch(arrayOf("*/*")) },
                         onChangeLutStrength = { viewModel.setLutStrength(it) },
+                        onChangeLookStyle = { c, s -> viewModel.setLookStyle(c, s) },
                         onOpenStudio = { viewModel.navigateTo(AppScreen.STUDIO) },
                         onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                     )

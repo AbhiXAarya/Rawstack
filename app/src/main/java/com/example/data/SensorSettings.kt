@@ -28,6 +28,107 @@ enum class BurstExportFormat(val label: String) {
     BOTH("Both"),
 }
 
+enum class GridOverlayMode(val label: String) {
+    NONE("Off"),
+    THIRDS("3×3"),
+    GOLDEN("Golden"),
+}
+
+data class CameraPreset(
+    val name: String,
+    val photoExportFormat: BurstExportFormat,
+    val aspectRatio: AspectRatioOption,
+    val toneMapper: ToneMapperMode,
+    val autoExposureEnabled: Boolean,
+    val manualIso: Int,
+    val manualShutterNs: Long,
+    val evBias: Float,
+    val autoWhiteBalanceEnabled: Boolean,
+    val whiteBalanceKelvin: Int,
+    val whiteBalanceTint: Float,
+    val activeCubeLutPath: String,
+    val activeCubeLutName: String,
+    val lutStrength: Float,
+    val lookContrast: Float = 0f,
+    val lookSaturation: Float = 0f,
+    val focusPeakingEnabled: Boolean,
+    val gridOverlayMode: GridOverlayMode,
+) {
+    fun encode(): String = listOf(
+        "name=${name.replace("|", " ")}",
+        "fmt=${photoExportFormat.name}",
+        "ar=${aspectRatio.name}",
+        "tm=${toneMapper.name}",
+        "ae=$autoExposureEnabled",
+        "iso=$manualIso",
+        "sh=$manualShutterNs",
+        "ev=$evBias",
+        "awb=$autoWhiteBalanceEnabled",
+        "k=$whiteBalanceKelvin",
+        "t=$whiteBalanceTint",
+        "lp=${activeCubeLutPath.replace("|", "")}",
+        "ln=${activeCubeLutName.replace("|", " ")}",
+        "ls=$lutStrength",
+        "lc=$lookContrast",
+        "lsa=$lookSaturation",
+        "fp=$focusPeakingEnabled",
+        "gr=${gridOverlayMode.name}",
+    ).joinToString("|")
+
+    companion object {
+        fun fromSettings(name: String, s: SensorSettings) = CameraPreset(
+            name = name,
+            photoExportFormat = s.photoExportFormat,
+            aspectRatio = s.aspectRatio,
+            toneMapper = s.toneMapper,
+            autoExposureEnabled = s.autoExposureEnabled,
+            manualIso = s.manualIso,
+            manualShutterNs = s.manualShutterNs,
+            evBias = s.evBias,
+            autoWhiteBalanceEnabled = s.autoWhiteBalanceEnabled,
+            whiteBalanceKelvin = s.whiteBalanceKelvin,
+            whiteBalanceTint = s.whiteBalanceTint,
+            activeCubeLutPath = s.activeCubeLutPath,
+            activeCubeLutName = s.activeCubeLutName,
+            lutStrength = s.lutStrength,
+            lookContrast = s.lookContrast,
+            lookSaturation = s.lookSaturation,
+            focusPeakingEnabled = s.focusPeakingEnabled,
+            gridOverlayMode = s.gridOverlayMode,
+        )
+
+        fun decode(raw: String): CameraPreset? {
+            if (raw.isBlank()) return null
+            return runCatching {
+                val map = raw.split("|").mapNotNull { entry ->
+                    val idx = entry.indexOf('=')
+                    if (idx > 0) entry.substring(0, idx) to entry.substring(idx + 1) else null
+                }.toMap()
+                CameraPreset(
+                    name = map["name"] ?: "Preset",
+                    photoExportFormat = runCatching { BurstExportFormat.valueOf(map["fmt"] ?: "DNG") }.getOrDefault(BurstExportFormat.DNG),
+                    aspectRatio = runCatching { AspectRatioOption.valueOf(map["ar"] ?: "RATIO_4_3") }.getOrDefault(AspectRatioOption.RATIO_4_3),
+                    toneMapper = runCatching { ToneMapperMode.valueOf(map["tm"] ?: "AGX") }.getOrDefault(ToneMapperMode.AGX),
+                    autoExposureEnabled = map["ae"]?.toBooleanStrictOrNull() ?: true,
+                    manualIso = (map["iso"]?.toIntOrNull() ?: 100).coerceIn(50, 12800),
+                    manualShutterNs = (map["sh"]?.toLongOrNull() ?: 10_000_000L).coerceIn(100_000L, 4_000_000_000L),
+                    evBias = (map["ev"]?.toFloatOrNull() ?: 0f).coerceIn(-3f, 3f),
+                    autoWhiteBalanceEnabled = map["awb"]?.toBooleanStrictOrNull() ?: true,
+                    whiteBalanceKelvin = (map["k"]?.toIntOrNull() ?: 5500).coerceIn(2500, 9000),
+                    whiteBalanceTint = (map["t"]?.toFloatOrNull() ?: 0f).coerceIn(-50f, 50f),
+                    activeCubeLutPath = map["lp"] ?: "",
+                    activeCubeLutName = map["ln"] ?: "",
+                    lutStrength = (map["ls"]?.toFloatOrNull() ?: 1f).coerceIn(0f, 1f),
+                    lookContrast = (map["lc"]?.toFloatOrNull() ?: 0f).coerceIn(-1f, 1f),
+                    lookSaturation = (map["lsa"]?.toFloatOrNull() ?: 0f).coerceIn(-1f, 1f),
+                    focusPeakingEnabled = map["fp"]?.toBooleanStrictOrNull() ?: false,
+                    gridOverlayMode = runCatching { GridOverlayMode.valueOf(map["gr"] ?: "NONE") }.getOrDefault(GridOverlayMode.NONE),
+                )
+            }.getOrNull()
+        }
+    }
+}
+
 enum class AspectRatioOption(val label: String, val ratioW: Float, val ratioH: Float) {
     RATIO_4_3("4:3", 4f, 3f),
     RATIO_16_9("16:9", 16f, 9f),
@@ -159,10 +260,27 @@ data class SensorSettings(
     val luminanceDenoiseEnabled: Boolean = false,
     val luminanceDenoiseStrength: Float = 0.35f,
     val lutStrength: Float = 1.0f,
+    val lookContrast: Float = 0f,     // -1.0 (soft/flat) .. +1.0 (punchy)
+    val lookSaturation: Float = 0f,   // -1.0 (B&W) .. +1.0 (vivid)
     val activeDcpPath: String = "",
     val activeDcpName: String = "",
     val activeCubeLutPath: String = "",
     val activeCubeLutName: String = "",
+    // Photo Mode Pro Upgrades
+    val photoExportFormat: BurstExportFormat = BurstExportFormat.DNG,
+    val evBias: Float = 0f,
+    val autoFocusEnabled: Boolean = true,
+    val manualFocusNormalized: Float = 0.5f,
+    val focusPeakingEnabled: Boolean = false,
+    val zebraClippingEnabled: Boolean = false,
+    val histogramEnabled: Boolean = false,
+    val gridOverlayMode: GridOverlayMode = GridOverlayMode.NONE,
+    val horizonLevelEnabled: Boolean = false,
+    val selfTimerSeconds: Int = 0,
+    val deadPixelCorrectionEnabled: Boolean = true,
+    val lensShadingCorrectionEnabled: Boolean = true,
+    val presetC1Raw: String = "",
+    val presetC2Raw: String = "",
 ) {
     val manualBlackLevels: FloatArray
         get() = floatArrayOf(

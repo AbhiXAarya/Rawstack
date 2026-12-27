@@ -14,6 +14,37 @@ data class CapturedRawFrame(
     val evOffset: Float,
 )
 
+data class LensShadingData(
+    val rows: Int,
+    val cols: Int,
+    val gains: FloatArray, // Interleaved [R, Gr, Gb, B] row-major gains (length = rows * cols * 4)
+)
+
+/**
+ * Linear heteroscedastic sensor noise model from Camera2 `SENSOR_NOISE_PROFILE`:
+ * variance(x) = max(1e-7, shotScale * max(0, x) + readOffset) in normalized [0..1] linear domain.
+ */
+data class SensorNoiseModel(
+    val shotScale: Float,
+    val readOffset: Float,
+    val isCalibratedFromCamera: Boolean = false,
+) {
+    fun varianceAt(linearValue: Float): Float {
+        val x = if (linearValue > 0f) linearValue else 0f
+        return (shotScale * x + readOffset).coerceAtLeast(1e-7f)
+    }
+
+    companion object {
+        fun forIsoFallback(iso: Int): SensorNoiseModel {
+            val gain = (iso.coerceAtLeast(50) / 100f)
+            // Conservative realistic smartphone CMOS RAW variance model in normalized [0..1]
+            val shot = (2.2e-5f * gain).coerceIn(1e-6f, 0.05f)
+            val read = (3.0e-6f * gain * gain).coerceIn(1e-7f, 0.02f)
+            return SensorNoiseModel(shotScale = shot, readOffset = read, isCalibratedFromCamera = false)
+        }
+    }
+}
+
 /**
  * Color & calibration metadata harvested from the Reference Frame's TotalCaptureResult
  * (or user sensor overrides).
@@ -30,10 +61,14 @@ data class RawBurstMetadata(
     val asShotNeutral: FloatArray, // [r, g, b]
     val calibrationIlluminant1: Int = 21, // D65
     val calibrationIlluminant2: Int = 17, // StdA
+    val forwardMatrix1: FloatArray? = null,
+    val forwardMatrix2: FloatArray? = null,
     val cameraModel: String = "RawStack Sensor",
     val exposureTimeNs: Long = 10_000_000L,
     val iso: Int = 100,
     val isSyntheticTestFrame: Boolean = false,
+    val lensShading: LensShadingData? = null,
+    val noiseModel: SensorNoiseModel? = null,
 ) {
     val cfaName: String
         get() = when (cfaPattern) {

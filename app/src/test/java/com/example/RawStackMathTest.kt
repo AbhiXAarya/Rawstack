@@ -167,4 +167,378 @@ class RawStackMathTest {
         val lj92 = Lj92Codec.verifyBitExact(stacked.bayer12Bit, stacked.bayerWidth, stacked.bayerHeight, stacked.metadata.bitDepth)
         assertTrue("Full-res stacked Bayer must remain bit-exact in LJ92", lj92.isBitExact)
     }
+
+    @Test
+    fun cameraPreset_roundTripsCleanly() {
+        val original = com.example.data.SensorSettings(
+            photoExportFormat = com.example.data.BurstExportFormat.BOTH,
+            aspectRatio = com.example.data.AspectRatioOption.RATIO_3_2,
+            toneMapper = com.example.data.ToneMapperMode.ACES_FILMIC,
+            autoExposureEnabled = false,
+            manualIso = 800,
+            manualShutterNs = 8_000_000L,
+            evBias = -0.7f,
+            autoWhiteBalanceEnabled = false,
+            whiteBalanceKelvin = 6200,
+            whiteBalanceTint = 8f,
+            focusPeakingEnabled = true,
+            gridOverlayMode = com.example.data.GridOverlayMode.GOLDEN,
+            lookContrast = 0.45f,
+            lookSaturation = -0.30f,
+        )
+        val preset = com.example.data.CameraPreset.fromSettings("C1", original)
+        val decoded = com.example.data.CameraPreset.decode(preset.encode())!!
+        assertEquals(com.example.data.BurstExportFormat.BOTH, decoded.photoExportFormat)
+        assertEquals(com.example.data.AspectRatioOption.RATIO_3_2, decoded.aspectRatio)
+        assertEquals(com.example.data.ToneMapperMode.ACES_FILMIC, decoded.toneMapper)
+        assertEquals(800, decoded.manualIso)
+        assertEquals(-0.7f, decoded.evBias, 0.001f)
+        assertEquals(6200, decoded.whiteBalanceKelvin)
+        assertEquals(com.example.data.GridOverlayMode.GOLDEN, decoded.gridOverlayMode)
+        assertTrue(decoded.focusPeakingEnabled)
+        assertEquals(0.45f, decoded.lookContrast, 0.001f)
+        assertEquals(-0.30f, decoded.lookSaturation, 0.001f)
+    }
+
+    @Test
+    fun lookContrastSaturation_matchesRec709MonochromeAndIdentity() {
+        val (idR, idG, idB) = com.example.color.ColorScience.applyLookContrastSaturation(
+            r = 0.7f, g = 0.4f, b = 0.2f, contrast = 0f, saturation = 0f,
+        )
+        assertEquals(0.7f, idR, 0.0001f)
+        assertEquals(0.4f, idG, 0.0001f)
+        assertEquals(0.2f, idB, 0.0001f)
+
+        val (monoR, monoG, monoB) = com.example.color.ColorScience.applyLookContrastSaturation(
+            r = 0.8f, g = 0.3f, b = 0.1f, contrast = 0f, saturation = -1f,
+        )
+        val expectedLuma = 0.2126f * 0.8f + 0.7152f * 0.3f + 0.0722f * 0.1f
+        assertEquals(expectedLuma, monoR, 0.0001f)
+        assertEquals(expectedLuma, monoG, 0.0001f)
+        assertEquals(expectedLuma, monoB, 0.0001f)
+
+        val (darkR, _, brightB) = com.example.color.ColorScience.applyLookContrastSaturation(
+            r = 0.3f, g = 0.5f, b = 0.7f, contrast = 1f, saturation = 0f,
+        )
+        assertTrue("High contrast should darken below 0.5 (got $darkR)", darkR < 0.3f)
+        assertTrue("High contrast should brighten above 0.5 (got $brightB)", brightB > 0.7f)
+        assertEquals(0.5f - darkR, brightB - 0.5f, 0.0001f)
+    }
+
+    @Test
+    fun deadPixelCorrection_replacesHotAndDeadOutliers() {
+        val w = 12
+        val h = 12
+        val bayer = FloatArray(w * h) { 0.42f }
+        bayer[6 * w + 6] = 1.0f // Hot pixel
+        bayer[4 * w + 4] = 0.0f // Dead stuck pixel
+
+        com.example.raw.RawHdrProcessor.correctDeadPixelsInPlace(bayer, w, h, cfaPattern = 0)
+        assertEquals(0.42f, bayer[6 * w + 6], 0.01f)
+        assertEquals(0.42f, bayer[4 * w + 4], 0.01f)
+    }
+
+    @Test
+    fun lensShadingCorrection_boostsCornerRelativeToCenter() {
+        val w = 16
+        val h = 16
+        val bayer = FloatArray(w * h) { 0.30f }
+        val gains = FloatArray(2 * 2 * 4) { 1.0f }
+        // Boost top-left cell (0,0) to 1.5x across all RGGB channels
+        gains[0] = 1.5f; gains[1] = 1.5f; gains[2] = 1.5f; gains[3] = 1.5f
+        val lsc = com.example.raw.LensShadingData(rows = 2, cols = 2, gains = gains)
+
+        com.example.raw.RawHdrProcessor.applyLensShadingInPlace(bayer, w, h, cfaPattern = 0, lsc = lsc)
+        assertEquals(0.45f, bayer[0], 0.01f)
+        assertEquals(0.30f, bayer[(h - 1) * w + (w - 1)], 0.01f)
+    }
+
+    @Test
+    fun builtInCubeLuts_providesTenValid33CubeLuts() {
+        val specs = com.example.color.BuiltInCubeLuts.specs
+        assertEquals(10, specs.size)
+        assertEquals(10, specs.map { it.id }.toSet().size)
+        assertEquals(10, specs.map { it.title }.toSet().size)
+
+        val expectedLen = 33 * 33 * 33 * 4
+        for (spec in specs) {
+            val lut = com.example.color.BuiltInCubeLuts.buildByPath(spec.virtualPath)!!
+            assertEquals(33, lut.size)
+            assertEquals(spec.title, lut.title)
+            assertEquals(expectedLen, lut.rgbaFloatData.size)
+            // Sample corners & mid-gray to ensure finite [0..1] range
+            val midIdx = ((16 * 33 + 16) * 33 + 16) * 4
+            for (ch in 0..2) {
+                val v = lut.rgbaFloatData[midIdx + ch]
+                assertTrue("${spec.id} mid-gray out of range: $v", v.isFinite() && v in 0f..1f)
+            }
+            if (spec.id == "noir_bw") {
+                val mr = lut.rgbaFloatData[midIdx]
+                val mg = lut.rgbaFloatData[midIdx + 1]
+                val mb = lut.rgbaFloatData[midIdx + 2]
+                assertTrue("Noir B&W should stay nearly neutral silver", kotlin.math.abs(mr - mb) < 0.03f && kotlin.math.abs(mg - mr) < 0.02f)
+            }
+        }
+    }
+
+    @Test
+    fun smartPhotoNrPolicy_matchesAllIsoThresholds() {
+        val cases = listOf(
+            // iso, expectedFrames, expectedLuma
+            Triple(100, 1, 0f),
+            Triple(200, 1, 0f),
+            Triple(201, 3, 0f),
+            Triple(350, 3, 0f),
+            Triple(399, 3, 0f),
+            Triple(400, 4, 0f),
+            Triple(401, 5, 0.5f),
+            Triple(600, 5, 0.5f),
+            Triple(601, 6, 0.5f),
+            Triple(1000, 6, 0.5f),
+            Triple(1001, 8, 1.0f),
+            Triple(3200, 8, 1.0f),
+        )
+        for ((iso, frames, luma) in cases) {
+            val plan = com.example.raw.SmartPhotoNrPolicy.forIso(iso)
+            assertEquals("ISO $iso frame count", frames, plan.frameCount)
+            assertEquals("ISO $iso luma strength", luma, plan.luminanceStrength, 0.0001f)
+            assertEquals("ISO $iso chroma always 100%", 1.0f, plan.chromaStrength, 0.0001f)
+        }
+    }
+
+    @Test
+    fun chromaDenoise_100Percent_hasNoLightLeakIntoDarkEdge() {
+        val w = 12
+        val h = 12
+        val rgb = FloatArray(w * h * 3)
+        // Left half: dark neutral shadow (0.02). Right half: bright warm yellow light (1.0, 0.85, 0.05).
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val o = (y * w + x) * 3
+                if (x < 6) {
+                    rgb[o] = 0.02f; rgb[o + 1] = 0.02f; rgb[o + 2] = 0.02f
+                } else {
+                    rgb[o] = 1.00f; rgb[o + 1] = 0.85f; rgb[o + 2] = 0.05f
+                }
+            }
+        }
+        com.example.raw.RawHdrProcessor.applyBilateralYcbcrDenoise(
+            rgb = rgb, w = w, h = h, chromaStrength = 1.0f, lumaStrength = 0.0f,
+        )
+        // Dark border pixel directly adjacent to bright light (x = 5, y = 6) must NOT leak color or lift
+        val edgeOff = (6 * w + 5) * 3
+        assertEquals(0.02f, rgb[edgeOff], 0.001f)
+        assertEquals(0.02f, rgb[edgeOff + 1], 0.001f)
+        assertEquals(0.02f, rgb[edgeOff + 2], 0.001f)
+
+        // Flat region with equal-luminance red/blue color speckle should smooth cleanly
+        val flat = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val o = (y * w + x) * 3
+                if ((x + y) % 2 == 0) {
+                    flat[o] = 0.44f; flat[o + 1] = 0.40f; flat[o + 2] = 0.36f
+                } else {
+                    flat[o] = 0.36f; flat[o + 1] = 0.40f; flat[o + 2] = 0.44f
+                }
+            }
+        }
+        com.example.raw.RawHdrProcessor.applyBilateralYcbcrDenoise(
+            rgb = flat, w = w, h = h, chromaStrength = 1.0f, lumaStrength = 0.0f,
+        )
+        val midOff = (6 * w + 6) * 3
+        val spreadAfter = kotlin.math.abs(flat[midOff] - flat[midOff + 2])
+        assertTrue("Expected flat chroma speckle to reduce significantly (got spread=$spreadAfter)", spreadAfter < 0.03f)
+    }
+
+    @Test
+    fun proNoiseTemporal_wienerDct_reducesNoiseAndHandlesShift() {
+        val w = 64
+        val h = 64
+        val rng = Random(42)
+        val noiseStd = 0.035f
+        val noiseModel = com.example.raw.SensorNoiseModel(
+            shotScale = noiseStd * noiseStd,
+            readOffset = noiseStd * noiseStd * 0.5f,
+            isCalibratedFromCamera = true,
+        )
+
+        fun makeFrame(shiftX: Int, shiftY: Int): FloatArray = FloatArray(w * h) { idx ->
+            val x = (idx % w) + shiftX
+            val y = (idx / w) + shiftY
+            val base = if (x < 32 && y < 64) 0.25f else 0.72f
+            val n = ((rng.nextFloat() + rng.nextFloat() + rng.nextFloat()) / 3f - 0.5f) * 2f * noiseStd * 1.8f
+            (base + n).coerceIn(0f, 1f)
+        }
+
+        val ref = makeFrame(0, 0)
+        val refLuma = com.example.raw.ProNoiseEngine.buildBayerQuadLuma(ref, w, h)
+        val accumDelta = FloatArray(w * h)
+        val accumHiSum = FloatArray(w * h)
+        val accumHiW = FloatArray(w * h)
+        val minMotion = FloatArray(w * h) { 1f }
+        val frameCount = 6
+
+        for (f in 1 until frameCount) {
+            val sx = if (f % 2 == 0) 2 else 0 // Even Bayer shift
+            val cur = makeFrame(sx, 0)
+            val curLuma = com.example.raw.ProNoiseEngine.buildBayerQuadLuma(cur, w, h)
+            val flow = com.example.raw.ProNoiseEngine.estimateTiledBayerFlow(
+                refLuma = refLuma,
+                curLuma = curLuma,
+                lumaW = w / 2,
+                lumaH = h / 2,
+                evScale = 1f,
+                noiseModel = noiseModel,
+            )
+            // Verify every shift is even (strict CFA parity!)
+            assertTrue(flow.dx.all { it % 2 == 0 })
+            assertTrue(flow.dy.all { it % 2 == 0 })
+            com.example.raw.ProNoiseEngine.accumulateFrameWienerDct(
+                refBayer = ref,
+                curBayer = cur,
+                fullW = w,
+                fullH = h,
+                evScale = 1f,
+                flow = flow,
+                noiseModel = noiseModel,
+                temporalStrength = 1.0f,
+                deghostThreshold = 0.14f,
+                accumDelta = accumDelta,
+                accumHighlightSum = accumHiSum,
+                accumHighlightW = accumHiW,
+                minMotionArr = minMotion,
+            )
+        }
+
+        val merged = FloatArray(w * h) { i -> (ref[i] + accumDelta[i] / frameCount).coerceIn(0f, 1f) }
+        fun flatStd(arr: FloatArray): Float {
+            var sum = 0.0
+            var cnt = 0
+            for (y in 8..56) for (x in 4..24) { sum += arr[y * w + x]; cnt++ }
+            val mean = sum / cnt
+            var v = 0.0
+            for (y in 8..56) for (x in 4..24) { val d = arr[y * w + x] - mean; v += d * d }
+            return kotlin.math.sqrt(v / cnt).toFloat()
+        }
+        val refStd = flatStd(ref)
+        val mergedStd = flatStd(merged)
+        assertTrue("HDR+ DCT Wiener must cut noise significantly (ref=$refStd, merged=$mergedStd)", mergedStd < refStd * 0.65f)
+        // Edge must remain crisp (high contrast across x=31 vs x=33)
+        val leftEdge = merged[32 * w + 28]
+        val rightEdge = merged[32 * w + 36]
+        assertTrue("Edge contrast must remain sharp (left=$leftEdge, right=$rightEdge)", rightEdge - leftEdge > 0.38f)
+    }
+
+    @Test
+    fun proNoiseWaveletLuminance_reducesGrainPreservingEdge() {
+        val w = 32
+        val h = 32
+        val rng = Random(99)
+        val rgb = FloatArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val base = if (x < 16) 0.30f else 0.85f
+                val grain = (rng.nextFloat() - 0.5f) * 0.06f
+                val v = (base + grain).coerceIn(0f, 1f)
+                val o = (y * w + x) * 3
+                rgb[o] = v; rgb[o + 1] = v; rgb[o + 2] = v
+            }
+        }
+        val before = rgb.copyOf()
+        com.example.raw.ProNoiseEngine.applyProYcbcrDenoise(
+            rgb = rgb, w = w, h = h, chromaStrength = 0f, lumaStrength = 1.0f,
+            noiseModel = com.example.raw.SensorNoiseModel.forIsoFallback(1600),
+        )
+        fun regionStd(arr: FloatArray): Float {
+            var sum = 0.0; var cnt = 0
+            for (y in 4..28) for (x in 2..12) { sum += arr[(y * w + x) * 3]; cnt++ }
+            val mean = sum / cnt
+            var v = 0.0
+            for (y in 4..28) for (x in 2..12) { val d = arr[(y * w + x) * 3] - mean; v += d * d }
+            return kotlin.math.sqrt(v / cnt).toFloat()
+        }
+        val stdBefore = regionStd(before)
+        val stdAfter = regionStd(rgb)
+        assertTrue("Wavelet luma NR should reduce flat grain (before=$stdBefore, after=$stdAfter)", stdAfter < stdBefore * 0.65f)
+        val step = rgb[(16 * w + 18) * 3] - rgb[(16 * w + 13) * 3]
+        assertTrue("Wavelet luma NR must keep step edge crisp (step=$step)", step > 0.45f)
+    }
+
+    @Test
+    fun proNoiseChroma_killsBroadBlotchesWithoutLeak() {
+        val w = 32
+        val h = 32
+        val rgb = FloatArray(w * h * 3)
+        // Broad 4x4 magenta/cyan blotches at constant luminance 0.35
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val o = (y * w + x) * 3
+                val patch = ((x / 4) + (y / 4)) % 2 == 0
+                if (patch) {
+                    rgb[o] = 0.40f; rgb[o + 1] = 0.35f; rgb[o + 2] = 0.30f
+                } else {
+                    rgb[o] = 0.30f; rgb[o + 1] = 0.35f; rgb[o + 2] = 0.40f
+                }
+            }
+        }
+        com.example.raw.ProNoiseEngine.applyProYcbcrDenoise(
+            rgb = rgb, w = w, h = h, chromaStrength = 1.0f, lumaStrength = 0f,
+        )
+        val mid = (16 * w + 16) * 3
+        val diffRB = kotlin.math.abs(rgb[mid] - rgb[mid + 2])
+        assertTrue("Multi-scale wavelet chroma NR should flatten broad blotches (diff=$diffRB)", diffRB < 0.03f)
+    }
+
+    @Test
+    fun universalColorMatrix_normalizesFlatSensorsWithoutTint() {
+        // Desaturated flat matrix (blended 30% toward gray)
+        val flat = floatArrayOf(
+            0.78f, 0.11f, 0.11f,
+            0.11f, 0.78f, 0.11f,
+            0.11f, 0.11f, 0.78f,
+        )
+        val gainBefore = com.example.color.ColorScience.measureMatrixChromaGain(flat)
+        val normalized = com.example.color.ColorScience.normalizeMatrixSaturation(flat)
+        val gainAfter = com.example.color.ColorScience.measureMatrixChromaGain(normalized)
+        assertTrue("Flat sensor matrix must boost toward target (before=$gainBefore, after=$gainAfter)", gainAfter > gainBefore + 0.4f)
+        // Neutral [1, 1, 1] must remain perfectly neutral (zero cast!)
+        val (nr, ng, nb) = com.example.color.ColorScience.applyMatrix3x3(normalized, 1f, 1f, 1f)
+        assertEquals(1f, nr, 0.001f)
+        assertEquals(1f, ng, 0.001f)
+        assertEquals(1f, nb, 0.001f)
+
+        // Already vivid matrix must NOT be oversaturated
+        val vivid = floatArrayOf(
+            1.45f, -0.32f, -0.13f,
+            -0.25f, 1.48f, -0.23f,
+            -0.12f, -0.35f, 1.47f,
+        )
+        val vividOut = com.example.color.ColorScience.normalizeMatrixSaturation(vivid)
+        assertEquals(
+            com.example.color.ColorScience.measureMatrixChromaGain(vivid),
+            com.example.color.ColorScience.measureMatrixChromaGain(vividOut),
+            0.001f,
+        )
+    }
+
+    @Test
+    fun punchyVividLook_boostsMutedColorsMoreThanSkinTones() {
+        // Neutral gray stays perfectly neutral
+        val (gr, gg, gb) = com.example.color.ColorScience.applyPunchyVividLook(0.5f, 0.5f, 0.5f)
+        assertEquals(gg, gr, 0.0001f)
+        assertEquals(gg, gb, 0.0001f)
+
+        // Muted sky blue gains noticeable chroma separation
+        val (sr, sg, sb) = com.example.color.ColorScience.applyPunchyVividLook(0.35f, 0.45f, 0.58f)
+        val beforeSky = 0.58f - 0.35f
+        val afterSky = sb - sr
+        assertTrue("Muted blue should become punchier (before=$beforeSky, after=$afterSky)", afterSky > beforeSky)
+
+        // Skin tone (R > G > B) gets a gentler relative boost than equivalent cool blue
+        val (kr, kg, kb) = com.example.color.ColorScience.applyPunchyVividLook(0.58f, 0.45f, 0.35f)
+        val skyRatio = afterSky / beforeSky
+        val skinRatio = (kr - kb) / (0.58f - 0.35f)
+        assertTrue("Skin tones should boost more gently than cool tones (skin=$skinRatio, sky=$skyRatio)", skinRatio < skyRatio)
+    }
 }
