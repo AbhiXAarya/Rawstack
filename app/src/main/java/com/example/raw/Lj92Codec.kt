@@ -28,6 +28,10 @@ object Lj92Codec {
 
     private class HuffCode(val code: Int, val length: Int)
 
+    private val CACHED_CODES: Array<HuffCode> = buildCodes(DHT_BITS, DHT_VALS)
+    private val ENC_CODE: IntArray = IntArray(17) { CACHED_CODES[it].code }
+    private val ENC_LEN: IntArray = IntArray(17) { CACHED_CODES[it].length }
+
     private fun buildCodes(bits: IntArray, vals: IntArray): Array<HuffCode> {
         val table = Array(17) { HuffCode(0, 0) }
         var code = 0
@@ -43,30 +47,55 @@ object Lj92Codec {
         return table
     }
 
+    /**
+     * Unsynchronized growable byte buffer bit-writer.
+     * Eliminates millions of synchronized ByteArrayOutputStream.write() calls per photo.
+     */
     private class BitWriter(initialCapacity: Int) {
-        val out = ByteArrayOutputStream(initialCapacity)
+        private var data = ByteArray(initialCapacity.coerceAtLeast(1024))
+        private var size = 0
         private var bitBuf = 0L
         private var bitCount = 0
 
+        private fun ensureCap(extra: Int) {
+            val need = size + extra
+            if (need > data.size) {
+                var newCap = data.size shl 1
+                while (newCap < need) newCap = newCap shl 1
+                data = data.copyOf(newCap)
+            }
+        }
+
         fun writeByteRaw(b: Int) {
-            out.write(b and 0xFF)
+            ensureCap(1)
+            data[size++] = b.toByte()
         }
 
         fun writeU16(v: Int) {
-            out.write((v ushr 8) and 0xFF)
-            out.write(v and 0xFF)
+            ensureCap(2)
+            data[size++] = (v ushr 8).toByte()
+            data[size++] = v.toByte()
         }
 
         fun writeBits(value: Int, count: Int) {
             val mask = (1L shl count) - 1L
             bitBuf = (bitBuf shl count) or (value.toLong() and mask)
             bitCount += count
-            while (bitCount >= 8) {
-                bitCount -= 8
-                val byte = ((bitBuf ushr bitCount) and 0xFFL).toInt()
-                out.write(byte)
-                // Escape literal 0xFF inside entropy-coded stream per JPEG byte stuffing rule
-                if (byte == 0xFF) out.write(0x00)
+            if (bitCount >= 8) {
+                ensureCap((bitCount ushr 3) * 2 + 2)
+                val d = data
+                var s = size
+                var bb = bitBuf
+                var bc = bitCount
+                while (bc >= 8) {
+                    bc -= 8
+                    val byte = ((bb ushr bc) and 0xFFL).toInt()
+                    d[s++] = byte.toByte()
+                    // Escape literal 0xFF inside entropy-coded stream per JPEG byte stuffing rule
+                    if (byte == 0xFF) d[s++] = 0
+                }
+                size = s
+                bitCount = bc
             }
         }
 
@@ -76,19 +105,16 @@ object Lj92Codec {
                 writeBits((1 shl pad) - 1, pad)
             }
         }
+
+        fun toByteArray(): ByteArray = data.copyOf(size)
     }
 
     private fun categoryOf(diff: Int): Int {
         val wrapped = diff.toShort().toInt()
         if (wrapped == 0) return 0
         if (wrapped == -32768) return 16
-        var mag = if (wrapped < 0) -wrapped else wrapped
-        var cat = 0
-        while (mag > 0) {
-            mag = mag ushr 1
-            cat++
-        }
-        return cat
+        val mag = if (wrapped < 0) -wrapped else wrapped
+        return 32 - Integer.numberOfLeadingZeros(mag)
     }
 
     fun encodeBayer(
@@ -113,8 +139,9 @@ object Lj92Codec {
         val components = 2
         val initialPred = 1 shl (bitDepth - 1)
         val maxVal = (1 shl bitDepth) - 1
-        val codes = buildCodes(DHT_BITS, DHT_VALS)
-        val bw = BitWriter(width * height)
+        val encCode = ENC_CODE
+        val encLen = ENC_LEN
+        val bw = BitWriter(width * height + 128)
 
         // SOI
         bw.writeU16(0xFFD8)
@@ -155,29 +182,54 @@ object Lj92Codec {
             val rowOff = y * width
             val prevRowOff = (y - 1) * width
             for (x in 0 until compWidth) {
-                for (c in 0 until components) {
-                    val colIdx = x * 2 + c
-                    val sample = min(maxVal, bayerPixels[rowOff + colIdx].toInt() and 0xFFFF)
-                    val pred = when {
-                        x == 0 && y == 0 -> initialPred
-                        x == 0 -> min(maxVal, bayerPixels[prevRowOff + colIdx].toInt() and 0xFFFF)
-                        else -> min(maxVal, bayerPixels[rowOff + colIdx - 2].toInt() and 0xFFFF)
+                val baseCol = x shl 1
+                var colIdx = baseCol
+                // Component 0 (even column)
+                var rawS = bayerPixels[rowOff + colIdx].toInt() and 0xFFFF
+                var sample = if (rawS > maxVal) maxVal else rawS
+                var pred = if (x == 0) {
+                    if (y == 0) initialPred else {
+                        val pv = bayerPixels[prevRowOff + colIdx].toInt() and 0xFFFF
+                        if (pv > maxVal) maxVal else pv
                     }
-                    val diff = (sample - pred).toShort().toInt()
-                    val cat = categoryOf(diff)
-                    val hc = codes[cat]
-                    bw.writeBits(hc.code, hc.length)
-                    if (cat in 1..15) {
-                        val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
-                        bw.writeBits(encBits, cat)
+                } else {
+                    val pv = bayerPixels[rowOff + colIdx - 2].toInt() and 0xFFFF
+                    if (pv > maxVal) maxVal else pv
+                }
+                var diff = (sample - pred).toShort().toInt()
+                var cat = categoryOf(diff)
+                bw.writeBits(encCode[cat], encLen[cat])
+                if (cat in 1..15) {
+                    val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                    bw.writeBits(encBits, cat)
+                }
+
+                // Component 1 (odd column)
+                colIdx = baseCol + 1
+                rawS = bayerPixels[rowOff + colIdx].toInt() and 0xFFFF
+                sample = if (rawS > maxVal) maxVal else rawS
+                pred = if (x == 0) {
+                    if (y == 0) initialPred else {
+                        val pv = bayerPixels[prevRowOff + colIdx].toInt() and 0xFFFF
+                        if (pv > maxVal) maxVal else pv
                     }
+                } else {
+                    val pv = bayerPixels[rowOff + colIdx - 2].toInt() and 0xFFFF
+                    if (pv > maxVal) maxVal else pv
+                }
+                diff = (sample - pred).toShort().toInt()
+                cat = categoryOf(diff)
+                bw.writeBits(encCode[cat], encLen[cat])
+                if (cat in 1..15) {
+                    val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                    bw.writeBits(encBits, cat)
                 }
             }
         }
 
         bw.flushWithOnes()
         bw.writeU16(0xFFD9) // EOI
-        return bw.out.toByteArray()
+        return bw.toByteArray()
     }
 
     /**
@@ -225,7 +277,25 @@ object Lj92Codec {
 
         require(compWidth > 0 && height > 0 && components == 2) { "Corrupt LJ92 SOF3 frame header." }
         val codes = buildCodes(bits, vals)
-        // Fast lookup tables grouped by bit length (1..16)
+        // Build O(1) canonical Huffman decode bounds per bit length (1..16)
+        val minCode = IntArray(17) { -1 }
+        val maxCode = IntArray(17) { -1 }
+        val valOffset = IntArray(17)
+        var symIdx = 0
+        var cRun = 0
+        for (len in 1..16) {
+            val cnt = bits[len - 1]
+            if (cnt > 0) {
+                minCode[len] = cRun
+                maxCode[len] = cRun + cnt - 1
+                valOffset[len] = symIdx - cRun
+                symIdx += cnt
+                cRun += cnt
+            }
+            cRun = cRun shl 1
+        }
+        val _unusedCodes = codes
+
         val width = compWidth * components
         val out = ShortArray(width * height)
         val mask = (1 shl bitDepth) - 1
@@ -252,9 +322,9 @@ object Lj92Codec {
             var code = 0
             for (len in 1..16) {
                 code = (code shl 1) or pullBit()
-                for (sym in 0..16) {
-                    val hc = codes[sym]
-                    if (hc.length == len && hc.code == code) return sym
+                val mx = maxCode[len]
+                if (mx >= 0 && code >= minCode[len] && code <= mx) {
+                    return vals[valOffset[len] + code]
                 }
             }
             error("Invalid Huffman code in LJ92 bitstream.")
@@ -271,7 +341,7 @@ object Lj92Codec {
                         16 -> -32768
                         else -> {
                             var raw = 0
-                            repeat(cat) { raw = (raw shl 1) or pullBit() }
+                            for (b in 0 until cat) raw = (raw shl 1) or pullBit()
                             val half = 1 shl (cat - 1)
                             if (raw < half) raw - ((1 shl cat) - 1) else raw
                         }

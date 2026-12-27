@@ -178,7 +178,8 @@ fun HorizonLevelOverlay(
     var rollDegrees by remember { mutableFloatStateOf(0f) }
 
     DisposableEffect(context) {
-        val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            ?: return@DisposableEffect onDispose { }
         val dm = context.getSystemService(DisplayManager::class.java)
         val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val listener = object : SensorEventListener {

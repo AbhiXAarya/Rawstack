@@ -477,7 +477,6 @@ fun ViewfinderScreen(
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
                                     textureRef = surface
-                                    cameraController.openCamera(surface, settings)
                                 }
 
                                 override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit

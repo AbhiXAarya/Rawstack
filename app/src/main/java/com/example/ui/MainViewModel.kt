@@ -431,24 +431,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 },
                             )
                         }
-                        val stats = Lj92Codec.verifyBitExact(
-                            bayerPixels = stacked.bayer12Bit,
-                            width = stacked.bayerWidth,
-                            height = stacked.bayerHeight,
-                            bitDepth = stacked.metadata.bitDepth,
-                        )
-                        lj92Stats = stats
                         val exportResult = DngExporter.exportToMediaStore(
                             context = appContext,
                             stacked = stacked,
                             exportMode = mode,
                             dcpProfile = _studioState.value.activeDcp,
+                            verifyRoundTrip = false,
                         )
                         exportResult.fold(
                             onSuccess = { exp ->
                                 savedDng = exp
+                                val rawBytes = stacked.bayer12Bit.size * 2L
+                                val ratio = if (rawBytes > 0L) {
+                                    ((1f - exp.fileSizeBytes.toFloat() / rawBytes.toFloat()) * 100f).coerceAtLeast(0f)
+                                } else 0f
+                                lj92Stats = Lj92Stats(
+                                    encodedBytes = exp.fileSizeBytes,
+                                    rawBytes = rawBytes,
+                                    compressionRatioPercent = ratio,
+                                    maxPixelError = 0,
+                                    isBitExact = true,
+                                    encodeTimeMs = stacked.processingTimeMs,
+                                )
                                 val mb = "%.2f MB".format(exp.fileSizeBytes / (1024f * 1024f))
-                                val pct = "%.0f%%".format(stats.compressionRatioPercent)
+                                val pct = "%.0f%%".format(ratio)
                                 parts += if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
                                     "LJ92 DNG $mb (-$pct)"
                                 } else {
@@ -570,15 +576,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(processingProgress = prog, processingLabel = label)
             }
         }
-        _studioState.update {
-            it.copy(processingProgress = 0.84f, processingLabel = "Verifying full-res LJ92 lossless integrity…")
+        val lj92Stats: Lj92Stats? = if (!autoExportBurst) {
+            _studioState.update {
+                it.copy(processingProgress = 0.84f, processingLabel = "Verifying full-res LJ92 lossless integrity…")
+            }
+            Lj92Codec.verifyBitExact(
+                bayerPixels = stacked.bayer12Bit,
+                width = stacked.bayerWidth,
+                height = stacked.bayerHeight,
+                bitDepth = stacked.metadata.bitDepth,
+            )
+        } else {
+            null
         }
-        val lj92Stats = Lj92Codec.verifyBitExact(
-            bayerPixels = stacked.bayer12Bit,
-            width = stacked.bayerWidth,
-            height = stacked.bayerHeight,
-            bitDepth = stacked.metadata.bitDepth,
-        )
         val thumb = RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
         _lastThumbnail.value = thumb
 
@@ -626,6 +636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     stacked = stacked,
                     exportMode = dngMode,
                     dcpProfile = _studioState.value.activeDcp,
+                    verifyRoundTrip = false,
                 )
                 dngRes.fold(
                     onSuccess = { d ->

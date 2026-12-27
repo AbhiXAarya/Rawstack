@@ -233,7 +233,11 @@ object RawHdrProcessor {
             wbGains = wbGains,
         )
         val mergedRgb = demosaicToRec709(previewMergedBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
-        val baseRgb = demosaicToRec709(previewRefBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
+        val baseRgb = if (frames.size == 1) {
+            mergedRgb.copyOf()
+        } else {
+            demosaicToRec709(previewRefBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
+        }
 
         // Multi-scale wavelet Luminance + two-stage leak-free Chroma Noise Reduction
         if (settings.chromaDenoiseEnabled || settings.luminanceDenoiseEnabled) {
@@ -345,33 +349,36 @@ object RawHdrProcessor {
         val out = FloatArray(outW * outH)
         val buf = frame.buffer
         val stride = frame.rowStrideBytes
+        val bufSize = buf.size
 
-        for (y in 0 until outH) {
-            val srcY = cropTop + y
-            val rowOff = srcY * stride
-            val dstRow = y * outW
-            for (x in 0 until outW) {
-                val srcX = cropLeft + x
-                val rawDn = if (frame.isPackedRaw12) {
-                    val bIdx = rowOff + (srcX / 2) * 3
-                    if (bIdx + 2 < buf.size) {
-                        val b0 = buf[bIdx].toInt() and 0xFF
-                        val b1 = buf[bIdx + 1].toInt() and 0xFF
-                        val b2 = buf[bIdx + 2].toInt() and 0xFF
-                        if ((srcX and 1) == 0) (b0 shl 4) or (b2 and 0x0F)
-                        else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
-                    } else 0
-                } else {
-                    val bIdx = rowOff + srcX * 2
-                    if (bIdx + 1 < buf.size) {
-                        (buf[bIdx].toInt() and 0xFF) or ((buf[bIdx + 1].toInt() and 0xFF) shl 8)
-                    } else 0
+        ParallelExec.parallelRows(outH) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val srcY = cropTop + y
+                val rowOff = srcY * stride
+                val dstRow = y * outW
+                for (x in 0 until outW) {
+                    val srcX = cropLeft + x
+                    val rawDn = if (frame.isPackedRaw12) {
+                        val bIdx = rowOff + (srcX / 2) * 3
+                        if (bIdx + 2 < bufSize) {
+                            val b0 = buf[bIdx].toInt() and 0xFF
+                            val b1 = buf[bIdx + 1].toInt() and 0xFF
+                            val b2 = buf[bIdx + 2].toInt() and 0xFF
+                            if ((srcX and 1) == 0) (b0 shl 4) or (b2 and 0x0F)
+                            else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                        } else 0
+                    } else {
+                        val bIdx = rowOff + srcX * 2
+                        if (bIdx + 1 < bufSize) {
+                            (buf[bIdx].toInt() and 0xFF) or ((buf[bIdx + 1].toInt() and 0xFF) shl 8)
+                        } else 0
+                    }
+
+                    val cfaIdx = cfaChannelIndex(x, y, cfaPattern)
+                    val bl = blackLevel[cfaIdx]
+                    val denom = max(1f, whiteLevel - bl)
+                    out[dstRow + x] = ((rawDn - bl) / denom).coerceIn(0f, 1f)
                 }
-
-                val cfaIdx = cfaChannelIndex(x, y, cfaPattern)
-                val bl = blackLevel[cfaIdx]
-                val denom = max(1f, whiteLevel - bl)
-                out[dstRow + x] = ((rawDn - bl) / denom).coerceIn(0f, 1f)
             }
         }
         return out
@@ -388,32 +395,50 @@ object RawHdrProcessor {
         cfaPattern: Int,
     ) {
         if (w < 6 || h < 6) return
-        val replacements = ArrayList<Pair<Int, Float>>()
-        for (y in 2 until h - 2) {
-            val rowOff = y * w
-            val rowUp = (y - 2) * w
-            val rowDn = (y + 2) * w
-            for (x in 2 until w - 2) {
-                val idx = rowOff + x
-                val c = bayer[idx]
-                val n0 = bayer[rowOff + x - 2]
-                val n1 = bayer[rowOff + x + 2]
-                val n2 = bayer[rowUp + x]
-                val n3 = bayer[rowDn + x]
-                val minN = min(min(n0, n1), min(n2, n3))
-                val maxN = max(max(n0, n1), max(n2, n3))
-                val med = (n0 + n1 + n2 + n3 - minN - maxN) * 0.5f
-                val spread = max(0.06f, (maxN - minN) * 1.4f)
-                // Only replace extreme isolated outliers (hot pixel or dead zero pixel)
-                val isHot = c > maxN + spread && c > med + 0.14f
-                val isDead = c < minN - spread && med > 0.10f && c < 0.015f
-                if (isHot || isDead) {
-                    replacements += idx to med
+        val lock = Any()
+        val repIdx = ArrayList<Int>(256)
+        val repVal = ArrayList<Float>(256)
+        ParallelExec.parallelRows(h - 4) { relStart, relEnd ->
+            val yStart = relStart + 2
+            val yEnd = relEnd + 2
+            var localIdx: ArrayList<Int>? = null
+            var localVal: ArrayList<Float>? = null
+            for (y in yStart until yEnd) {
+                val rowOff = y * w
+                val rowUp = (y - 2) * w
+                val rowDn = (y + 2) * w
+                for (x in 2 until w - 2) {
+                    val idx = rowOff + x
+                    val c = bayer[idx]
+                    val n0 = bayer[rowOff + x - 2]
+                    val n1 = bayer[rowOff + x + 2]
+                    val n2 = bayer[rowUp + x]
+                    val n3 = bayer[rowDn + x]
+                    val minN = min(min(n0, n1), min(n2, n3))
+                    val maxN = max(max(n0, n1), max(n2, n3))
+                    val med = (n0 + n1 + n2 + n3 - minN - maxN) * 0.5f
+                    val spread = max(0.06f, (maxN - minN) * 1.4f)
+                    val isHot = c > maxN + spread && c > med + 0.14f
+                    val isDead = c < minN - spread && med > 0.10f && c < 0.015f
+                    if (isHot || isDead) {
+                        if (localIdx == null) {
+                            localIdx = ArrayList()
+                            localVal = ArrayList()
+                        }
+                        localIdx.add(idx)
+                        localVal!!.add(med)
+                    }
+                }
+            }
+            if (localIdx != null && localIdx.isNotEmpty()) {
+                synchronized(lock) {
+                    repIdx.addAll(localIdx)
+                    repVal.addAll(localVal!!)
                 }
             }
         }
-        for ((idx, v) in replacements) {
-            bayer[idx] = v
+        for (i in 0 until repIdx.size) {
+            bayer[repIdx[i]] = repVal[i]
         }
     }
 
@@ -439,26 +464,28 @@ object RawHdrProcessor {
         val invW = 1f / (w - 1).coerceAtLeast(1)
         val invH = 1f / (h - 1).coerceAtLeast(1)
 
-        for (y in 0 until h) {
-            val gy = y * invH * maxRow
-            val r0 = gy.toInt().coerceIn(0, maxRow)
-            val r1 = (r0 + 1).coerceAtMost(maxRow)
-            val fy = gy - r0
-            val rowOff = y * w
-            for (x in 0 until w) {
-                val gx = x * invW * maxCol
-                val c0 = gx.toInt().coerceIn(0, maxCol)
-                val c1 = (c0 + 1).coerceAtMost(maxCol)
-                val fx = gx - c0
-                val ch = cfaChannelIndex(x, y, cfaPattern)
-                val g00 = gains[(r0 * cols + c0) * 4 + ch]
-                val g10 = gains[(r0 * cols + c1) * 4 + ch]
-                val g01 = gains[(r1 * cols + c0) * 4 + ch]
-                val g11 = gains[(r1 * cols + c1) * 4 + ch]
-                val top = g00 + (g10 - g00) * fx
-                val bot = g01 + (g11 - g01) * fx
-                val gain = (top + (bot - top) * fy).coerceIn(0.8f, 3.5f)
-                bayer[rowOff + x] = (bayer[rowOff + x] * gain).coerceIn(0f, 1.0f)
+        ParallelExec.parallelRows(h) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val gy = y * invH * maxRow
+                val r0 = gy.toInt().coerceIn(0, maxRow)
+                val r1 = (r0 + 1).coerceAtMost(maxRow)
+                val fy = gy - r0
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    val gx = x * invW * maxCol
+                    val c0 = gx.toInt().coerceIn(0, maxCol)
+                    val c1 = (c0 + 1).coerceAtMost(maxCol)
+                    val fx = gx - c0
+                    val ch = cfaChannelIndex(x, y, cfaPattern)
+                    val g00 = gains[(r0 * cols + c0) * 4 + ch]
+                    val g10 = gains[(r0 * cols + c1) * 4 + ch]
+                    val g01 = gains[(r1 * cols + c0) * 4 + ch]
+                    val g11 = gains[(r1 * cols + c1) * 4 + ch]
+                    val top = g00 + (g10 - g00) * fx
+                    val bot = g01 + (g11 - g01) * fx
+                    val gain = (top + (bot - top) * fy).coerceIn(0.8f, 3.5f)
+                    bayer[rowOff + x] = (bayer[rowOff + x] * gain).coerceIn(0f, 1.0f)
+                }
             }
         }
     }
@@ -472,14 +499,18 @@ object RawHdrProcessor {
         val out = ShortArray(w * h)
         val wl = metadata.whiteLevel
         val wlInt = wl.roundToInt()
-        for (y in 0 until h) {
-            val rowOff = y * w
-            for (x in 0 until w) {
-                val idx = rowOff + x
-                val cfaIdx = cfaChannelIndex(x, y, metadata.cfaPattern)
-                val bl = metadata.blackLevel[cfaIdx]
-                val dn = (linearBayer[idx].coerceAtLeast(0f) * (wl - bl) + bl).roundToInt()
-                out[idx] = dn.coerceIn(0, wlInt).toShort()
+        val blArr = metadata.blackLevel
+        val cfa = metadata.cfaPattern
+        ParallelExec.parallelRows(h) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    val idx = rowOff + x
+                    val cfaIdx = cfaChannelIndex(x, y, cfa)
+                    val bl = blArr[cfaIdx]
+                    val dn = (linearBayer[idx].coerceAtLeast(0f) * (wl - bl) + bl).roundToInt()
+                    out[idx] = dn.coerceIn(0, wlInt).toShort()
+                }
             }
         }
         return out
@@ -498,34 +529,36 @@ object RawHdrProcessor {
         camTo709: FloatArray,
     ): FloatArray {
         val rgb = FloatArray(w * h * 3)
-        for (y in 0 until h) {
-            val yM = max(0, y - 1)
-            val yP = min(h - 1, y + 1)
-            for (x in 0 until w) {
-                val xM = max(0, x - 1)
-                val xP = min(w - 1, x + 1)
-                val c = bayer[y * w + x]
-                val hAvg = 0.5f * (bayer[y * w + xM] + bayer[y * w + xP])
-                val vAvg = 0.5f * (bayer[yM * w + x] + bayer[yP * w + x])
-                val gAvg = 0.5f * (hAvg + vAvg)
-                val diagAvg = 0.25f * (
-                    bayer[yM * w + xM] + bayer[yM * w + xP] +
-                        bayer[yP * w + xM] + bayer[yP * w + xP]
-                    )
-                val cfaIdx = cfaChannelIndex(x, y, cfaPattern)
-                val rRaw: Float; val gRaw: Float; val bRaw: Float
-                when (cfaIdx) {
-                    0 -> { rRaw = c; gRaw = gAvg; bRaw = diagAvg }
-                    1 -> { rRaw = hAvg; gRaw = c; bRaw = vAvg }
-                    2 -> { rRaw = vAvg; gRaw = c; bRaw = hAvg }
-                    else -> { rRaw = diagAvg; gRaw = gAvg; bRaw = c }
+        ParallelExec.parallelRows(h) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val yM = max(0, y - 1)
+                val yP = min(h - 1, y + 1)
+                for (x in 0 until w) {
+                    val xM = max(0, x - 1)
+                    val xP = min(w - 1, x + 1)
+                    val c = bayer[y * w + x]
+                    val hAvg = 0.5f * (bayer[y * w + xM] + bayer[y * w + xP])
+                    val vAvg = 0.5f * (bayer[yM * w + x] + bayer[yP * w + x])
+                    val gAvg = 0.5f * (hAvg + vAvg)
+                    val diagAvg = 0.25f * (
+                        bayer[yM * w + xM] + bayer[yM * w + xP] +
+                            bayer[yP * w + xM] + bayer[yP * w + xP]
+                        )
+                    val cfaIdx = cfaChannelIndex(x, y, cfaPattern)
+                    val rRaw: Float; val gRaw: Float; val bRaw: Float
+                    when (cfaIdx) {
+                        0 -> { rRaw = c; gRaw = gAvg; bRaw = diagAvg }
+                        1 -> { rRaw = hAvg; gRaw = c; bRaw = vAvg }
+                        2 -> { rRaw = vAvg; gRaw = c; bRaw = hAvg }
+                        else -> { rRaw = diagAvg; gRaw = gAvg; bRaw = c }
+                    }
+                    val (wr, wg, wb) = ColorScience.applyHighlightSafeWb(rRaw, gRaw, bRaw, wbGains)
+                    val (rr, gg, bb) = ColorScience.applyMatrix3x3(camTo709, wr, wg, wb)
+                    val o = (y * w + x) * 3
+                    rgb[o] = rr
+                    rgb[o + 1] = gg
+                    rgb[o + 2] = bb
                 }
-                val (wr, wg, wb) = ColorScience.applyHighlightSafeWb(rRaw, gRaw, bRaw, wbGains)
-                val (rr, gg, bb) = ColorScience.applyMatrix3x3(camTo709, wr, wg, wb)
-                val o = (y * w + x) * 3
-                rgb[o] = rr
-                rgb[o + 1] = gg
-                rgb[o + 2] = bb
             }
         }
         return rgb

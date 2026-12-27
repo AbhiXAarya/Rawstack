@@ -81,7 +81,14 @@ data class CameraUiTelemetry(
 class Camera2RawController(private val context: Context) {
 
     private val tag = "Camera2RawController"
-    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+    private val stateLock = Any()
+
+    @Volatile
+    private var openGeneration: Long = 0L
+
+    @Volatile
+    private var activeSurfaceTexture: SurfaceTexture? = null
 
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
@@ -140,10 +147,26 @@ class Camera2RawController(private val context: Context) {
     @Volatile
     private var sensorOrientationDeg: Int = 90
 
-    private fun ensureThread() {
-        if (bgThread == null) {
-            bgThread = HandlerThread("RawStackCamera2").also { it.start() }
-            bgHandler = Handler(bgThread!!.looper)
+    private fun ensureThread(): Handler? = synchronized(stateLock) {
+        if (bgThread == null || bgThread?.isAlive != true) {
+            runCatching {
+                bgThread = HandlerThread("RawStackCamera2").also { it.start() }
+                bgHandler = Handler(bgThread!!.looper)
+            }.onFailure { err ->
+                Log.e(tag, "Failed to start camera background thread", err)
+            }
+        }
+        bgHandler
+    }
+
+    private fun postToBg(action: () -> Unit) {
+        val handler = ensureThread()
+        if (handler != null) {
+            handler.post {
+                runCatching { action() }.onFailure { err ->
+                    Log.w(tag, "Background camera action ignored: ${err.message}", err)
+                }
+            }
         }
     }
 
@@ -164,12 +187,74 @@ class Camera2RawController(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun openCamera(surfaceTexture: SurfaceTexture, settings: SensorSettings) {
-        currentSettings = settings
-        ensureThread()
-        closeCamera()
-        _telemetry.value = _telemetry.value.copy(status = CameraStatus.OPENING, lastError = null)
+        val cm = cameraManager
+        if (cm == null) {
+            _telemetry.value = _telemetry.value.copy(
+                status = CameraStatus.NO_RAW_SUPPORT,
+                lastError = "Camera service unavailable on this device.",
+            )
+            return
+        }
 
-        val ids = runCatching { cameraManager.cameraIdList }.getOrNull().orEmpty()
+        // Deduplicate back-to-back calls for the exact same SurfaceTexture while opening/previewing
+        synchronized(stateLock) {
+            val st = _telemetry.value.status
+            if (activeSurfaceTexture === surfaceTexture &&
+                (st == CameraStatus.OPENING || st == CameraStatus.PREVIEWING || st == CameraStatus.CAPTURING_BURST)
+            ) {
+                currentSettings = settings
+                return
+            }
+        }
+
+        currentSettings = settings
+        val handler = ensureThread()
+        if (handler == null) {
+            _telemetry.value = _telemetry.value.copy(
+                status = CameraStatus.ERROR,
+                lastError = "Unable to start camera thread.",
+            )
+            return
+        }
+
+        val gen = synchronized(stateLock) {
+            closeCameraLocked()
+            activeSurfaceTexture = surfaceTexture
+            _telemetry.value = _telemetry.value.copy(status = CameraStatus.OPENING, lastError = null)
+            ++openGeneration
+        }
+
+        // Perform all Camera2 metadata lookup, ImageReader allocation, and openCamera on bgHandler
+        // so the UI thread stays responsive and races with closeCamera() are eliminated.
+        handler.post {
+            try {
+                openCameraOnBg(gen, cm, handler, surfaceTexture, settings)
+            } catch (t: Throwable) {
+                Log.e(tag, "openCamera failed", t)
+                synchronized(stateLock) {
+                    if (openGeneration == gen) {
+                        closeCameraLocked()
+                        _telemetry.value = _telemetry.value.copy(
+                            status = CameraStatus.ERROR,
+                            lastError = t.message ?: "Unable to open camera (${t.javaClass.simpleName}).",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraOnBg(
+        gen: Long,
+        cm: CameraManager,
+        handler: Handler,
+        surfaceTexture: SurfaceTexture,
+        settings: SensorSettings,
+    ) {
+        if (openGeneration != gen) return
+
+        val ids = runCatching { cm.cameraIdList }.getOrNull().orEmpty()
         if (ids.isEmpty()) {
             _telemetry.value = _telemetry.value.copy(
                 status = CameraStatus.NO_RAW_SUPPORT,
@@ -180,12 +265,12 @@ class Camera2RawController(private val context: Context) {
 
         val targetId = ids.firstOrNull { id ->
             runCatching {
-                cameraManager.getCameraCharacteristics(id)
+                cm.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.LENS_FACING) == lensFacing
             }.getOrDefault(false)
         } ?: ids.first()
 
-        val chars = runCatching { cameraManager.getCameraCharacteristics(targetId) }.getOrNull()
+        val chars = runCatching { cm.getCameraCharacteristics(targetId) }.getOrNull()
         if (chars == null) {
             _telemetry.value = _telemetry.value.copy(
                 status = CameraStatus.ERROR,
@@ -193,14 +278,22 @@ class Camera2RawController(private val context: Context) {
             )
             return
         }
+        if (openGeneration != gen) return
+
         currentCharacteristics = chars
-        sensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        activeMinFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-        activeMaxZoom = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 4.0f
-        } else {
-            chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
-        }.coerceAtLeast(1.0f)
+        sensorOrientationDeg = runCatching {
+            chars.get(CameraCharacteristics.SENSOR_ORIENTATION)
+        }.getOrNull() ?: 90
+        activeMinFocusDistance = runCatching {
+            chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+        }.getOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+        activeMaxZoom = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 4.0f
+            } else {
+                chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+            }
+        }.getOrNull()?.takeIf { it.isFinite() }?.coerceAtLeast(1.0f) ?: 4.0f
         currentZoomRatio = 1.0f
         afAeLocked = false
         activeMeteringRect = null
@@ -211,15 +304,27 @@ class Camera2RawController(private val context: Context) {
             afAeLocked = false,
         )
 
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val rawSensorSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
-        val raw12Sizes = map?.getOutputSizes(ImageFormat.RAW12)
-        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val map = runCatching {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        }.getOrNull()
+        val rawSensorSizes = runCatching {
+            map?.getOutputSizes(ImageFormat.RAW_SENSOR)
+        }.getOrNull()?.filter { it.width > 0 && it.height > 0 }
+        val raw12Sizes = runCatching {
+            map?.getOutputSizes(ImageFormat.RAW12)
+        }.getOrNull()?.filter { it.width > 0 && it.height > 0 }
+        val caps = runCatching {
+            chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        }.getOrNull() ?: IntArray(0)
         val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
 
         val formatAndSize = when {
-            !rawSensorSizes.isNullOrEmpty() -> ImageFormat.RAW_SENSOR to rawSensorSizes.maxBy { it.width * it.height }
-            !raw12Sizes.isNullOrEmpty() -> ImageFormat.RAW12 to raw12Sizes.maxBy { it.width * it.height }
+            !rawSensorSizes.isNullOrEmpty() -> {
+                ImageFormat.RAW_SENSOR to rawSensorSizes.maxBy { it.width.toLong() * it.height.toLong() }
+            }
+            !raw12Sizes.isNullOrEmpty() -> {
+                ImageFormat.RAW12 to raw12Sizes.maxBy { it.width.toLong() * it.height.toLong() }
+            }
             else -> null
         }
 
@@ -233,125 +338,295 @@ class Camera2RawController(private val context: Context) {
             )
         }
 
-        val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)
+        val previewSizes = runCatching {
+            map?.getOutputSizes(SurfaceTexture::class.java)
+        }.getOrNull()?.filter { it.width > 0 && it.height > 0 }
         val chosenPreview = previewSizes?.firstOrNull { it.width in 960..1920 }
             ?: previewSizes?.firstOrNull()
             ?: Size(1280, 720)
-        surfaceTexture.setDefaultBufferSize(chosenPreview.width, chosenPreview.height)
-        previewSurface = Surface(surfaceTexture)
 
-        if (formatAndSize != null) {
-            currentFormat = formatAndSize.first
-            currentRawSize = formatAndSize.second
-            // Safe ring buffer (capped at 12 so HALs never crash on 16/20/24/30-frame bursts!)
-            val maxImages = (settings.frameCount + 2).coerceIn(6, 12)
-            rawReader = ImageReader.newInstance(
-                currentRawSize.width,
-                currentRawSize.height,
-                currentFormat,
-                maxImages,
-            )
+        val pSurf = runCatching {
+            surfaceTexture.setDefaultBufferSize(chosenPreview.width, chosenPreview.height)
+            Surface(surfaceTexture)
+        }.getOrNull()
+        if (pSurf == null || !pSurf.isValid) {
+            runCatching { pSurf?.release() }
             _telemetry.value = _telemetry.value.copy(
-                cameraId = targetId,
-                lensFacing = lensFacing,
-                rawFormatLabel = if (currentFormat == ImageFormat.RAW12) "RAW12" else "RAW_SENSOR",
-                rawResolutionLabel = "${currentRawSize.width}×${currentRawSize.height}",
+                status = CameraStatus.ERROR,
+                lastError = "Preview surface became unavailable.",
             )
+            return
+        }
+
+        var createdReader: ImageReader? = null
+        var rawAllocError: String? = null
+        if (hasRaw && formatAndSize != null) {
+            val fmt = formatAndSize.first
+            val sz = formatAndSize.second
+            currentFormat = fmt
+            currentRawSize = sz
+            // Keep ImageReader buffer lean so 12MP-50MP sensors never blow DMA-BUF / ION memory.
+            // Frames are drained continuously via onImageAvailableListener during bursts.
+            val candidateCounts = listOf(4, 3, 2)
+            for (maxImages in candidateCounts) {
+                val attempt = runCatching {
+                    ImageReader.newInstance(sz.width, sz.height, fmt, maxImages)
+                }
+                val r = attempt.getOrNull()
+                if (r != null) {
+                    createdReader = r
+                    break
+                } else {
+                    rawAllocError = attempt.exceptionOrNull()?.message
+                    Log.w(tag, "ImageReader alloc failed (${sz.width}x${sz.height}, max=$maxImages): $rawAllocError")
+                }
+            }
+            if (createdReader != null) {
+                _telemetry.value = _telemetry.value.copy(
+                    cameraId = targetId,
+                    lensFacing = lensFacing,
+                    rawFormatLabel = if (fmt == ImageFormat.RAW12) "RAW12" else "RAW_SENSOR",
+                    rawResolutionLabel = "${sz.width}×${sz.height}",
+                )
+            } else {
+                _telemetry.value = _telemetry.value.copy(
+                    cameraId = targetId,
+                    lensFacing = lensFacing,
+                    rawFormatLabel = "Preview Only",
+                    rawResolutionLabel = "${chosenPreview.width}×${chosenPreview.height}",
+                    lastError = rawAllocError ?: "Device rejected RAW buffer allocation; opened preview only.",
+                )
+            }
+        }
+
+        synchronized(stateLock) {
+            if (openGeneration != gen) {
+                runCatching { createdReader?.close() }
+                runCatching { pSurf.release() }
+                return
+            }
+            previewSurface = pSurf
+            rawReader = createdReader
         }
 
         runCatching {
-            cameraManager.openCamera(targetId, object : CameraDevice.StateCallback() {
+            cm.openCamera(targetId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
-                    cameraDevice = device
-                    createSession(device, hasRaw && rawReader != null)
+                    val active = synchronized(stateLock) {
+                        if (openGeneration != gen) {
+                            false
+                        } else {
+                            cameraDevice = device
+                            true
+                        }
+                    }
+                    if (!active) {
+                        runCatching { device.close() }
+                        return
+                    }
+                    val includeRaw = hasRaw && rawReader != null
+                    createSession(gen, device, includeRaw, allowPreviewFallback = true)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    cameraDevice = null
+                    runCatching { device.close() }
+                    synchronized(stateLock) {
+                        if (openGeneration == gen) {
+                            cameraDevice = null
+                            captureSession = null
+                        }
+                    }
                 }
 
                 override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    cameraDevice = null
+                    runCatching { device.close() }
+                    synchronized(stateLock) {
+                        if (openGeneration == gen) {
+                            cameraDevice = null
+                            captureSession = null
+                            _telemetry.value = _telemetry.value.copy(
+                                status = CameraStatus.ERROR,
+                                lastError = "Camera2 error code $error",
+                            )
+                        }
+                    }
+                }
+            }, handler)
+        }.onFailure { err ->
+            synchronized(stateLock) {
+                if (openGeneration == gen) {
+                    closeCameraLocked()
                     _telemetry.value = _telemetry.value.copy(
                         status = CameraStatus.ERROR,
-                        lastError = "Camera2 error code $error",
+                        lastError = err.message ?: "Unable to open camera.",
                     )
                 }
-            }, bgHandler)
-        }.onFailure { err ->
-            _telemetry.value = _telemetry.value.copy(
-                status = CameraStatus.ERROR,
-                lastError = err.message ?: "Unable to open camera.",
-            )
+            }
         }
     }
 
     fun switchLens(surfaceTexture: SurfaceTexture, settings: SensorSettings) {
-        lensFacing = if (lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
-            CameraCharacteristics.LENS_FACING_FRONT
-        } else {
-            CameraCharacteristics.LENS_FACING_BACK
+        synchronized(stateLock) {
+            activeSurfaceTexture = null
+            lensFacing = if (lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_FRONT
+            } else {
+                CameraCharacteristics.LENS_FACING_BACK
+            }
         }
         openCamera(surfaceTexture, settings)
     }
 
     @Suppress("DEPRECATION")
-    private fun createSession(device: CameraDevice, includeRaw: Boolean) {
-        val pSurf = previewSurface ?: return
-        val targets = if (includeRaw && rawReader != null) {
-            listOf(pSurf, rawReader!!.surface)
-        } else {
-            listOf(pSurf)
+    private fun createSession(
+        gen: Long,
+        device: CameraDevice,
+        includeRaw: Boolean,
+        allowPreviewFallback: Boolean,
+    ) {
+        val (pSurf, reader) = synchronized(stateLock) {
+            if (openGeneration != gen) return
+            previewSurface to rawReader
         }
+        if (pSurf == null || !pSurf.isValid) {
+            _telemetry.value = _telemetry.value.copy(
+                status = CameraStatus.ERROR,
+                lastError = "Preview surface is invalid.",
+            )
+            return
+        }
+        val rawSurface = if (includeRaw && reader != null) {
+            runCatching { reader.surface }.getOrNull()?.takeIf { it.isValid }
+        } else {
+            null
+        }
+        val useRaw = rawSurface != null
+        val targets = if (useRaw) listOf(pSurf, rawSurface!!) else listOf(pSurf)
+        val handler = ensureThread() ?: return
+
         runCatching {
             device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    startPreview(device, session)
+                    val active = synchronized(stateLock) {
+                        if (openGeneration != gen) {
+                            false
+                        } else {
+                            captureSession = session
+                            true
+                        }
+                    }
+                    if (!active) {
+                        runCatching { session.close() }
+                        return
+                    }
+                    startPreview(gen, device, session, hasRawTarget = useRaw)
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    _telemetry.value = _telemetry.value.copy(
-                        status = CameraStatus.ERROR,
-                        lastError = "CaptureSession configuration failed.",
-                    )
+                    if (openGeneration != gen) return
+                    if (useRaw && allowPreviewFallback) {
+                        Log.w(tag, "RAW+Preview session rejected by HAL; falling back to preview-only.")
+                        synchronized(stateLock) {
+                            runCatching { rawReader?.close() }
+                            rawReader = null
+                        }
+                        _telemetry.value = _telemetry.value.copy(
+                            rawFormatLabel = "Preview Only",
+                            lastError = "This camera rejected simultaneous RAW stream; running preview only.",
+                        )
+                        createSession(gen, device, includeRaw = false, allowPreviewFallback = false)
+                    } else {
+                        _telemetry.value = _telemetry.value.copy(
+                            status = CameraStatus.ERROR,
+                            lastError = "CaptureSession configuration failed.",
+                        )
+                    }
                 }
-            }, bgHandler)
+            }, handler)
         }.onFailure { err ->
-            _telemetry.value = _telemetry.value.copy(
-                status = CameraStatus.ERROR,
-                lastError = err.message,
-            )
+            Log.e(tag, "createCaptureSession failed (useRaw=$useRaw)", err)
+            if (useRaw && allowPreviewFallback && openGeneration == gen) {
+                synchronized(stateLock) {
+                    runCatching { rawReader?.close() }
+                    rawReader = null
+                }
+                _telemetry.value = _telemetry.value.copy(
+                    rawFormatLabel = "Preview Only",
+                    lastError = err.message ?: "RAW stream unsupported; running preview only.",
+                )
+                createSession(gen, device, includeRaw = false, allowPreviewFallback = false)
+            } else if (openGeneration == gen) {
+                _telemetry.value = _telemetry.value.copy(
+                    status = CameraStatus.ERROR,
+                    lastError = err.message ?: "Failed to create camera session.",
+                )
+            }
         }
     }
 
-    private fun startPreview(device: CameraDevice, session: CameraCaptureSession) {
-        val pSurf = previewSurface ?: return
-        val tapRawStream = liveRawPreviewEnabled && rawReader != null && !isCapturing
-        val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            addTarget(pSurf)
-            if (tapRawStream) addTarget(rawReader!!.surface)
-            applyFocusToBuilder(this, currentSettings)
-            applyExposureAndWb(this, currentSettings, chars = currentCharacteristics)
-            activeMeteringRect?.let { mr ->
-                if (currentSettings.autoFocusEnabled) {
-                    runCatching { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr)) }
-                }
-                if (currentSettings.autoExposureEnabled) {
-                    runCatching { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr)) }
-                }
-            }
-            if (afAeLocked) {
-                runCatching { set(CaptureRequest.CONTROL_AE_LOCK, true) }
-            }
-            applyZoomToBuilder(this, currentZoomRatio)
+    private fun startPreview(
+        gen: Long,
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        hasRawTarget: Boolean = (rawReader != null),
+    ) {
+        val (pSurf, reader) = synchronized(stateLock) {
+            if (openGeneration != gen) return
+            previewSurface to rawReader
         }
-        if (tapRawStream) {
-            attachLiveRawPreviewListener(rawReader!!)
-        } else if (!isCapturing) {
-            rawReader?.setOnImageAvailableListener(null, bgHandler)
+        if (pSurf == null || !pSurf.isValid) return
+
+        val handler = ensureThread() ?: return
+        val tapRawStream = hasRawTarget && liveRawPreviewEnabled && reader != null && !isCapturing
+
+        val reqBuilder = runCatching {
+            device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+        }.getOrElse { err ->
+            Log.e(tag, "createCaptureRequest failed", err)
+            if (openGeneration == gen) {
+                _telemetry.value = _telemetry.value.copy(
+                    status = CameraStatus.ERROR,
+                    lastError = err.message ?: "Failed to build preview request.",
+                )
+            }
+            return
+        }
+
+        val addedPreview = runCatching { reqBuilder.addTarget(pSurf) }.isSuccess
+        if (!addedPreview) return
+
+        var rawAttached = false
+        if (tapRawStream && reader != null) {
+            rawAttached = runCatching {
+                val rs = reader.surface
+                if (rs.isValid) {
+                    reqBuilder.addTarget(rs)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
+
+        runCatching { applyFocusToBuilder(reqBuilder, currentSettings) }
+        runCatching { applyExposureAndWb(reqBuilder, currentSettings, chars = currentCharacteristics) }
+        activeMeteringRect?.let { mr ->
+            if (currentSettings.autoFocusEnabled) {
+                runCatching { reqBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr)) }
+            }
+            if (currentSettings.autoExposureEnabled) {
+                runCatching { reqBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr)) }
+            }
+        }
+        if (afAeLocked) {
+            runCatching { reqBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true) }
+        }
+        runCatching { applyZoomToBuilder(reqBuilder, currentZoomRatio) }
+
+        if (rawAttached && reader != null) {
+            attachLiveRawPreviewListener(reader)
+        } else if (!isCapturing && reader != null) {
+            runCatching { reader.setOnImageAvailableListener(null, handler) }
         }
 
         val tagStatus = injectCustomVendorTag(reqBuilder, currentSettings)
@@ -370,48 +645,68 @@ class Camera2RawController(private val context: Context) {
                         request: CaptureRequest,
                         result: TotalCaptureResult,
                     ) {
-                        result.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME)?.let {
-                            lastExposureNs = it
-                        }
-                        result.get(TotalCaptureResult.SENSOR_SENSITIVITY)?.let {
-                            lastIso = it
-                        }
-                        result.get(TotalCaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.let { pts ->
-                            if (pts.size >= 3) {
-                                val r = pts[0].toFloat()
-                                val g = pts[1].toFloat()
-                                val b = pts[2].toFloat()
-                                if (r.isFinite() && g.isFinite() && b.isFinite() && r > 0.05f && g > 0.05f && b > 0.05f) {
-                                    lastNeutral = floatArrayOf(r, g, b)
+                        if (openGeneration != gen) return
+                        runCatching {
+                            result.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME)?.let {
+                                lastExposureNs = it
+                            }
+                            result.get(TotalCaptureResult.SENSOR_SENSITIVITY)?.let {
+                                lastIso = it
+                            }
+                            result.get(TotalCaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.let { pts ->
+                                if (pts.size >= 3) {
+                                    val r = pts[0].toFloat()
+                                    val g = pts[1].toFloat()
+                                    val b = pts[2].toFloat()
+                                    if (r.isFinite() && g.isFinite() && b.isFinite() &&
+                                        r > 0.05f && g > 0.05f && b > 0.05f
+                                    ) {
+                                        lastNeutral = floatArrayOf(r, g, b)
+                                    }
                                 }
                             }
+                            _telemetry.value = _telemetry.value.copy(
+                                liveExposureNs = lastExposureNs,
+                                liveIso = lastIso,
+                            )
                         }
-                        _telemetry.value = _telemetry.value.copy(
-                            liveExposureNs = lastExposureNs,
-                            liveIso = lastIso,
-                        )
                     }
                 },
-                bgHandler,
+                handler,
             )
+        }.onFailure { err ->
+            Log.w(tag, "setRepeatingRequest failed: ${err.message}", err)
+            if (openGeneration == gen) {
+                _telemetry.value = _telemetry.value.copy(
+                    status = CameraStatus.ERROR,
+                    lastError = err.message ?: "Preview stream interrupted.",
+                )
+            }
         }
     }
 
     private fun applySettingsToPreview() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        startPreview(device, session)
+        postToBg {
+            val (gen, device, session) = synchronized(stateLock) {
+                Triple(openGeneration, cameraDevice, captureSession)
+            }
+            if (device != null && session != null) {
+                startPreview(gen, device, session, hasRawTarget = (rawReader != null))
+            }
+        }
     }
 
     private fun applyFocusToBuilder(builder: CaptureRequest.Builder, settings: SensorSettings) {
         if (settings.autoFocusEnabled || activeMinFocusDistance <= 0f) {
-            builder.set(
-                CaptureRequest.CONTROL_AF_MODE,
-                if (afAeLocked) CaptureRequest.CONTROL_AF_MODE_AUTO
-                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
-            )
+            runCatching {
+                builder.set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    if (afAeLocked) CaptureRequest.CONTROL_AF_MODE_AUTO
+                    else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                )
+            }
         } else {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            runCatching { builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF) }
             // normalized 0f -> infinity (0 diopters), 1f -> closest macro (activeMinFocusDistance)
             val diopters = (settings.manualFocusNormalized.coerceIn(0f, 1f) * activeMinFocusDistance)
             runCatching { builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters) }
@@ -424,36 +719,38 @@ class Camera2RawController(private val context: Context) {
         chars: CameraCharacteristics?,
     ) {
         if (settings.autoExposureEnabled) {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            val evRange = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-            val evStep = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+            runCatching { builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON) }
+            val evRange = runCatching { chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) }.getOrNull()
+            val evStep = runCatching { chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() }.getOrNull() ?: 0f
             if (evRange != null && evStep > 0.001f) {
                 val steps = (settings.evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
                 runCatching { builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps) }
             }
         } else {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            val expRange = chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            runCatching { builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF) }
+            val expRange = runCatching { chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) }.getOrNull()
+            val isoRange = runCatching { chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) }.getOrNull()
             val evMult = 2.0.pow(settings.evBias.toDouble())
             val rawExp = (settings.manualShutterNs * evMult).toLong()
             val exp = if (expRange != null) rawExp.coerceIn(expRange.lower, expRange.upper) else rawExp
             val iso = if (isoRange != null) settings.manualIso.coerceIn(isoRange.lower, isoRange.upper)
             else settings.manualIso
-            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
-            builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            runCatching { builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp) }
+            runCatching { builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso) }
         }
 
         if (settings.autoWhiteBalanceEnabled) {
-            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            runCatching { builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO) }
         } else {
             val wb = ColorScience.kelvinTintToWbGains(settings.whiteBalanceKelvin, settings.whiteBalanceTint)
-            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-            builder.set(
-                CaptureRequest.COLOR_CORRECTION_GAINS,
-                RggbChannelVector(wb[0], 1.0f, 1.0f, wb[2]),
-            )
+            runCatching { builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF) }
+            runCatching { builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX) }
+            runCatching {
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_GAINS,
+                    RggbChannelVector(wb[0], 1.0f, 1.0f, wb[2]),
+                )
+            }
         }
     }
 
@@ -490,20 +787,33 @@ class Camera2RawController(private val context: Context) {
         afAeLocked = lockAeAf
         _telemetry.value = _telemetry.value.copy(afAeLocked = lockAeAf)
 
-        runCatching {
-            val triggerBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(pSurf)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
-                if (currentSettings.autoExposureEnabled) {
-                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
-                }
-                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                applyExposureAndWb(this, currentSettings, chars)
-                applyZoomToBuilder(this, currentZoomRatio)
+        postToBg {
+            val (gen, curDevice, curSession, curSurf) = synchronized(stateLock) {
+                if (cameraDevice !== device || captureSession !== session || previewSurface !== pSurf) return@postToBg
+                arrayOf<Any?>(openGeneration, cameraDevice, captureSession, previewSurface)
             }
-            session.capture(triggerBuilder.build(), null, bgHandler)
-            applySettingsToPreview()
+            val g = gen as Long
+            val d = curDevice as? CameraDevice ?: return@postToBg
+            val s = curSession as? CameraCaptureSession ?: return@postToBg
+            val surf = curSurf as? Surface ?: return@postToBg
+            if (!surf.isValid || openGeneration != g) return@postToBg
+            runCatching {
+                val triggerBuilder = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(surf)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                    if (currentSettings.autoExposureEnabled) {
+                        set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+                    }
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    applyExposureAndWb(this, currentSettings, chars)
+                    applyZoomToBuilder(this, currentZoomRatio)
+                }
+                s.capture(triggerBuilder.build(), null, ensureThread())
+                if (openGeneration == g) {
+                    startPreview(g, d, s, hasRawTarget = (rawReader != null))
+                }
+            }
         }
     }
 
@@ -521,123 +831,130 @@ class Camera2RawController(private val context: Context) {
      */
     private fun attachLiveRawPreviewListener(reader: ImageReader) {
         val chars = currentCharacteristics ?: return
-        reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            try {
-                if (isCapturing || !liveRawPreviewEnabled) return@setOnImageAvailableListener
-                val cb = liveRawCallback ?: return@setOnImageAvailableListener
-                val now = System.currentTimeMillis()
-                if (now - lastLiveRawPushMs < 65L) return@setOnImageAvailableListener
-                lastLiveRawPushMs = now
+        val handler = ensureThread() ?: return
+        runCatching {
+            reader.setOnImageAvailableListener({ r ->
+                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    if (isCapturing || !liveRawPreviewEnabled) return@setOnImageAvailableListener
+                    val cb = liveRawCallback ?: return@setOnImageAvailableListener
+                    val now = System.currentTimeMillis()
+                    if (now - lastLiveRawPushMs < 65L) return@setOnImageAvailableListener
+                    lastLiveRawPushMs = now
 
-                val plane = img.planes[0]
-                val buf = plane.buffer
-                val srcW = img.width
-                val srcH = img.height
-                val rowStride = plane.rowStride
-                val isRaw12 = (img.format == ImageFormat.RAW12)
-                var step = 1
-                while ((srcW / step) > 640 || (srcH / step) > 480) step *= 2
-                val outW = ((srcW / step) / 2) * 2
-                val outH = ((srcH / step) / 2) * 2
-                val packed = ByteArray(outW * outH * 2)
+                    val planes = img.planes
+                    if (planes.isEmpty()) return@setOnImageAvailableListener
+                    val plane = planes[0]
+                    val buf = plane.buffer
+                    val srcW = img.width
+                    val srcH = img.height
+                    if (srcW < 4 || srcH < 4) return@setOnImageAvailableListener
+                    val rowStride = plane.rowStride
+                    val isRaw12 = (img.format == ImageFormat.RAW12)
+                    var step = 1
+                    while ((srcW / step) > 640 || (srcH / step) > 480) step *= 2
+                    val outW = ((srcW / step) / 2) * 2
+                    val outH = ((srcH / step) / 2) * 2
+                    if (outW < 2 || outH < 2) return@setOnImageAvailableListener
+                    val packed = ByteArray(outW * outH * 2)
 
-                val bufLimit = buf.limit()
-                val basePos = buf.position()
+                    val bufLimit = buf.limit()
+                    val basePos = buf.position()
 
-                for (dy in 0 until outH step 2) {
-                    val sy0 = dy * step
-                    val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
-                    for (dx in 0 until outW step 2) {
-                        val sx0 = dx * step
-                        val sx1 = (sx0 + 1).coerceAtMost(srcW - 1)
-                        val coords = arrayOf(
-                            sx0 to sy0, sx1 to sy0,
-                            sx0 to sy1, sx1 to sy1,
-                        )
-                        val dstCoords = arrayOf(
-                            dx to dy, (dx + 1) to dy,
-                            dx to (dy + 1), (dx + 1) to (dy + 1),
-                        )
-                        for (k in 0 until 4) {
-                            val (sx, sy) = coords[k]
-                            val dn = if (isRaw12) {
-                                val bi = basePos + sy * rowStride + (sx / 2) * 3
-                                if (bi + 2 < bufLimit) {
-                                    val b0 = buf.get(bi).toInt() and 0xFF
-                                    val b1 = buf.get(bi + 1).toInt() and 0xFF
-                                    val b2 = buf.get(bi + 2).toInt() and 0xFF
-                                    if ((sx and 1) == 0) (b0 shl 4) or (b2 and 0x0F)
-                                    else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
-                                } else 0
-                            } else {
-                                val bi = basePos + sy * rowStride + sx * 2
-                                if (bi + 1 < bufLimit) {
-                                    (buf.get(bi).toInt() and 0xFF) or ((buf.get(bi + 1).toInt() and 0xFF) shl 8)
-                                } else 0
+                    for (dy in 0 until outH step 2) {
+                        val sy0 = dy * step
+                        val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
+                        for (dx in 0 until outW step 2) {
+                            val sx0 = dx * step
+                            val sx1 = (sx0 + 1).coerceAtMost(srcW - 1)
+                            val coords = arrayOf(
+                                sx0 to sy0, sx1 to sy0,
+                                sx0 to sy1, sx1 to sy1,
+                            )
+                            val dstCoords = arrayOf(
+                                dx to dy, (dx + 1) to dy,
+                                dx to (dy + 1), (dx + 1) to (dy + 1),
+                            )
+                            for (k in 0 until 4) {
+                                val (sx, sy) = coords[k]
+                                val dn = if (isRaw12) {
+                                    val bi = basePos + sy * rowStride + (sx / 2) * 3
+                                    if (bi >= 0 && bi + 2 < bufLimit) {
+                                        val b0 = buf.get(bi).toInt() and 0xFF
+                                        val b1 = buf.get(bi + 1).toInt() and 0xFF
+                                        val b2 = buf.get(bi + 2).toInt() and 0xFF
+                                        if ((sx and 1) == 0) (b0 shl 4) or (b2 and 0x0F)
+                                        else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                                    } else 0
+                                } else {
+                                    val bi = basePos + sy * rowStride + sx * 2
+                                    if (bi >= 0 && bi + 1 < bufLimit) {
+                                        (buf.get(bi).toInt() and 0xFF) or ((buf.get(bi + 1).toInt() and 0xFF) shl 8)
+                                    } else 0
+                                }
+                                val (ox, oy) = dstCoords[k]
+                                val o = (oy * outW + ox) * 2
+                                packed[o] = (dn and 0xFF).toByte()
+                                packed[o + 1] = ((dn ushr 8) and 0xFF).toByte()
                             }
-                            val (ox, oy) = dstCoords[k]
-                            val o = (oy * outW + ox) * 2
-                            packed[o] = (dn and 0xFF).toByte()
-                            packed[o + 1] = ((dn ushr 8) and 0xFF).toByte()
                         }
                     }
-                }
 
-                val meta = extractMetadata(chars, null, srcW, srcH, currentSettings)
-                val wb = if (currentSettings.autoWhiteBalanceEnabled) {
-                    ColorScience.safeWbGainsFromNeutral(lastNeutral)
-                } else {
-                    ColorScience.kelvinTintToWbGains(currentSettings.whiteBalanceKelvin, currentSettings.whiteBalanceTint)
-                }
-                val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
-                    colorMatrix1 = meta.colorMatrix1,
-                    colorMatrix2 = meta.colorMatrix2,
-                    forwardMatrix1 = meta.forwardMatrix1,
-                    forwardMatrix2 = meta.forwardMatrix2,
-                    illuminant1 = meta.calibrationIlluminant1,
-                    illuminant2 = meta.calibrationIlluminant2,
-                    wbGains = wb,
-                )
-
-                if (currentSettings.histogramEnabled) {
-                    _liveHistogram.value = computeLiveRawHistogram(
-                        rg8 = packed,
-                        width = outW,
-                        height = outH,
-                        cfa = meta.cfaPattern,
-                        bl = meta.blackLevel,
-                        wl = meta.whiteLevel,
-                    )
-                }
-
-                cb(
-                    LiveRawFramePacket(
-                        rg8Bytes = packed,
-                        width = outW,
-                        height = outH,
-                        cfaPattern = meta.cfaPattern,
-                        blackLevel = meta.blackLevel,
-                        whiteLevel = meta.whiteLevel,
+                    val meta = extractMetadata(chars, null, srcW, srcH, currentSettings)
+                    val wb = if (currentSettings.autoWhiteBalanceEnabled) {
+                        ColorScience.safeWbGainsFromNeutral(lastNeutral)
+                    } else {
+                        ColorScience.kelvinTintToWbGains(currentSettings.whiteBalanceKelvin, currentSettings.whiteBalanceTint)
+                    }
+                    val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
+                        colorMatrix1 = meta.colorMatrix1,
+                        colorMatrix2 = meta.colorMatrix2,
+                        forwardMatrix1 = meta.forwardMatrix1,
+                        forwardMatrix2 = meta.forwardMatrix2,
+                        illuminant1 = meta.calibrationIlluminant1,
+                        illuminant2 = meta.calibrationIlluminant2,
                         wbGains = wb,
-                        camToRec709 = camTo709,
-                        sensorOrientationDeg = sensorOrientationDeg,
-                        mirrorHorizontal = (lensFacing == CameraCharacteristics.LENS_FACING_FRONT),
-                    ),
-                )
-            } finally {
-                img.close()
-            }
-        }, bgHandler)
+                    )
+
+                    if (currentSettings.histogramEnabled) {
+                        _liveHistogram.value = computeLiveRawHistogram(
+                            rg8 = packed,
+                            width = outW,
+                            height = outH,
+                            cfa = meta.cfaPattern,
+                            bl = meta.blackLevel,
+                            wl = meta.whiteLevel,
+                        )
+                    }
+
+                    cb(
+                        LiveRawFramePacket(
+                            rg8Bytes = packed,
+                            width = outW,
+                            height = outH,
+                            cfaPattern = meta.cfaPattern,
+                            blackLevel = meta.blackLevel,
+                            whiteLevel = meta.whiteLevel,
+                            wbGains = wb,
+                            camToRec709 = camTo709,
+                            sensorOrientationDeg = sensorOrientationDeg,
+                            mirrorHorizontal = (lensFacing == CameraCharacteristics.LENS_FACING_FRONT),
+                        ),
+                    )
+                } catch (t: Throwable) {
+                    Log.w(tag, "Live RAW preview frame skipped: ${t.message}")
+                } finally {
+                    runCatching { img.close() }
+                }
+            }, handler)
+        }
     }
 
     fun setZoomRatio(ratio: Float) {
         val clamped = ratio.coerceIn(1.0f, activeMaxZoom)
         currentZoomRatio = clamped
         _telemetry.value = _telemetry.value.copy(liveZoomRatio = clamped)
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        startPreview(device, session)
+        applySettingsToPreview()
     }
 
     private fun applyZoomToBuilder(builder: CaptureRequest.Builder, zoom: Float) {
@@ -645,16 +962,19 @@ class Camera2RawController(private val context: Context) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             runCatching { builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped) }
         } else {
-            val activeArray = currentCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                ?: return
+            val activeArray = runCatching {
+                currentCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            }.getOrNull() ?: return
             val cropW = (activeArray.width() / clamped).toInt().coerceAtLeast(1)
             val cropH = (activeArray.height() / clamped).toInt().coerceAtLeast(1)
             val left = (activeArray.width() - cropW) / 2
             val top = (activeArray.height() - cropH) / 2
-            builder.set(
-                CaptureRequest.SCALER_CROP_REGION,
-                android.graphics.Rect(left, top, left + cropW, top + cropH),
-            )
+            runCatching {
+                builder.set(
+                    CaptureRequest.SCALER_CROP_REGION,
+                    android.graphics.Rect(left, top, left + cropW, top + cropH),
+                )
+            }
         }
     }
 
@@ -714,14 +1034,23 @@ class Camera2RawController(private val context: Context) {
         val chars = currentCharacteristics
             ?: return Result.failure(IllegalStateException("Missing camera characteristics."))
 
+        val handler = ensureThread()
+            ?: return Result.failure(IllegalStateException("Camera background thread unavailable."))
         isCapturing = true
-        val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(reader.surface)
-            applyExposureAndWb(this, settings, chars)
-            set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-            applyZoomToBuilder(this, currentZoomRatio)
+        val reqBuilder = runCatching {
+            device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                applyExposureAndWb(this, settings, chars)
+                runCatching {
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                }
+                runCatching { set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF) }
+                runCatching { set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF) }
+                applyZoomToBuilder(this, currentZoomRatio)
+            }
+        }.getOrElse { err ->
+            isCapturing = false
+            return Result.failure(err)
         }
         injectCustomVendorTag(reqBuilder, settings)
 
@@ -734,29 +1063,39 @@ class Camera2RawController(private val context: Context) {
             burstTargetCount = 1,
         )
 
-        reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
-            try {
-                val plane = img.planes[0]
-                val buf = plane.buffer
-                val copy = ByteArray(buf.remaining())
-                buf.get(copy)
-                val frame = CapturedRawFrame(
-                    buffer = copy,
-                    width = img.width,
-                    height = img.height,
-                    rowStrideBytes = plane.rowStride,
-                    isPackedRaw12 = (img.format == ImageFormat.RAW12),
-                    exposureTimeNs = lastExposureNs,
-                    iso = lastIso,
-                    evOffset = 0f,
-                )
-                _telemetry.value = _telemetry.value.copy(burstCapturedCount = 1)
-                frameDeferred.complete(frame)
-            } finally {
-                img.close()
-            }
-        }, bgHandler)
+        val listenerOk = runCatching {
+            reader.setOnImageAvailableListener({ r ->
+                val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    val planes = img.planes
+                    if (planes.isEmpty()) return@setOnImageAvailableListener
+                    val plane = planes[0]
+                    val buf = plane.buffer
+                    val copy = ByteArray(buf.remaining())
+                    buf.get(copy)
+                    val frame = CapturedRawFrame(
+                        buffer = copy,
+                        width = img.width,
+                        height = img.height,
+                        rowStrideBytes = plane.rowStride,
+                        isPackedRaw12 = (img.format == ImageFormat.RAW12),
+                        exposureTimeNs = lastExposureNs,
+                        iso = lastIso,
+                        evOffset = 0f,
+                    )
+                    _telemetry.value = _telemetry.value.copy(burstCapturedCount = 1)
+                    frameDeferred.complete(frame)
+                } catch (t: Throwable) {
+                    Log.w(tag, "RAW photo read failed: ${t.message}")
+                } finally {
+                    runCatching { img.close() }
+                }
+            }, handler)
+        }.isSuccess
+        if (!listenerOk) {
+            isCapturing = false
+            return Result.failure(IllegalStateException("RAW reader closed before capture."))
+        }
 
         return runCatching {
             session.capture(
@@ -770,25 +1109,25 @@ class Camera2RawController(private val context: Context) {
                         resultDeferred.complete(result)
                     }
                 },
-                bgHandler,
+                handler,
             )
             val frame = withTimeoutOrNull(8_000L) { frameDeferred.await() }
                 ?: error("Timed out waiting for RAW photo frame.")
             val result = withTimeoutOrNull(3_000L) { resultDeferred.await() }
             isCapturing = false
-            reader.setOnImageAvailableListener(null, bgHandler)
+            runCatching { reader.setOnImageAvailableListener(null, handler) }
             _telemetry.value = _telemetry.value.copy(status = CameraStatus.PREVIEWING)
             applySettingsToPreview()
 
             val meta = extractMetadata(chars, result, frame.width, frame.height, settings)
             val adjusted = frame.copy(
-                exposureTimeNs = result?.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME) ?: lastExposureNs,
-                iso = result?.get(TotalCaptureResult.SENSOR_SENSITIVITY) ?: lastIso,
+                exposureTimeNs = runCatching { result?.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME) }.getOrNull() ?: lastExposureNs,
+                iso = runCatching { result?.get(TotalCaptureResult.SENSOR_SENSITIVITY) }.getOrNull() ?: lastIso,
             )
             adjusted to meta
         }.onFailure {
             isCapturing = false
-            reader.setOnImageAvailableListener(null, bgHandler)
+            runCatching { reader.setOnImageAvailableListener(null, handler) }
             _telemetry.value = _telemetry.value.copy(status = CameraStatus.PREVIEWING)
             applySettingsToPreview()
         }
@@ -816,53 +1155,61 @@ class Camera2RawController(private val context: Context) {
             .coerceIn(100_000L, 1_000_000_000L)
         val baseIso = (if (settings.autoExposureEnabled) lastIso else settings.manualIso)
             .coerceIn(50, 12800)
-        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val handler = ensureThread()
+            ?: return Result.failure(IllegalStateException("Camera background thread unavailable."))
+        val isoRange = runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) }.getOrNull()
+        val expRange = runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) }.getOrNull()
 
         isCapturing = true
         val requests = ArrayList<CaptureRequest>(n)
         val frameEvs = ArrayList<Pair<Long, Int>>(n)
         val evOffsets = FloatArray(n)
 
-        for (i in 0 until n) {
-            val evOff = (i - midIdx) * evStep
-            evOffsets[i] = evOff
-            val mult = 2.0.pow(evOff.toDouble())
-            var targetExp = (baseExp * mult).toLong()
-            var targetIso = baseIso
-            if (expRange != null) {
-                if (targetExp > expRange.upper) {
-                    val over = targetExp.toDouble() / expRange.upper.toDouble()
-                    targetExp = expRange.upper
-                    targetIso = (baseIso * over).toInt()
+        val buildOk = runCatching {
+            for (i in 0 until n) {
+                val evOff = (i - midIdx) * evStep
+                evOffsets[i] = evOff
+                val mult = 2.0.pow(evOff.toDouble())
+                var targetExp = (baseExp * mult).toLong()
+                var targetIso = baseIso
+                if (expRange != null) {
+                    if (targetExp > expRange.upper) {
+                        val over = targetExp.toDouble() / expRange.upper.toDouble()
+                        targetExp = expRange.upper
+                        targetIso = (baseIso * over).toInt()
+                    }
+                    targetExp = targetExp.coerceIn(expRange.lower, expRange.upper)
                 }
-                targetExp = targetExp.coerceIn(expRange.lower, expRange.upper)
-            }
-            if (isoRange != null) {
-                targetIso = targetIso.coerceIn(isoRange.lower, isoRange.upper)
-            }
-            frameEvs += targetExp to targetIso
+                if (isoRange != null) {
+                    targetIso = targetIso.coerceIn(isoRange.lower, isoRange.upper)
+                }
+                frameEvs += targetExp to targetIso
 
-            val b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(reader.surface)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                if (settings.autoWhiteBalanceEnabled) {
-                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                } else {
-                    val wb = ColorScience.kelvinTintToWbGains(settings.whiteBalanceKelvin, settings.whiteBalanceTint)
-                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-                    set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-                    set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(wb[0], 1.0f, 1.0f, wb[2]))
+                val b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(reader.surface)
+                    runCatching { set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF) }
+                    if (settings.autoWhiteBalanceEnabled) {
+                        runCatching { set(CaptureRequest.CONTROL_AWB_LOCK, true) }
+                    } else {
+                        val wb = ColorScience.kelvinTintToWbGains(settings.whiteBalanceKelvin, settings.whiteBalanceTint)
+                        runCatching { set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF) }
+                        runCatching { set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX) }
+                        runCatching { set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(wb[0], 1.0f, 1.0f, wb[2])) }
+                    }
+                    runCatching { set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp) }
+                    runCatching { set(CaptureRequest.SENSOR_SENSITIVITY, targetIso) }
+                    runCatching { set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON) }
+                    runCatching { set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF) }
+                    runCatching { set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF) }
+                    applyZoomToBuilder(this, currentZoomRatio)
                 }
-                set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExp)
-                set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
-                set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-                set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                applyZoomToBuilder(this, currentZoomRatio)
+                injectCustomVendorTag(b, settings)
+                requests += b.build()
             }
-            injectCustomVendorTag(b, settings)
-            requests += b.build()
+        }
+        if (buildOk.isFailure) {
+            isCapturing = false
+            return Result.failure(buildOk.exceptionOrNull() ?: IllegalStateException("Failed to build burst requests."))
         }
 
         val capturedFrames = CopyOnWriteArrayList<CapturedRawFrame>()
@@ -876,33 +1223,43 @@ class Camera2RawController(private val context: Context) {
             burstTargetCount = n,
         )
 
-        reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
-            try {
-                val plane = img.planes[0]
-                val byteBuf = plane.buffer
-                val copy = ByteArray(byteBuf.remaining())
-                byteBuf.get(copy)
-                val idx = frameIdxCounter.coerceIn(0, n - 1)
-                frameIdxCounter++
-                capturedFrames += CapturedRawFrame(
-                    buffer = copy,
-                    width = img.width,
-                    height = img.height,
-                    rowStrideBytes = plane.rowStride,
-                    isPackedRaw12 = (img.format == ImageFormat.RAW12),
-                    exposureTimeNs = frameEvs[idx].first,
-                    iso = frameEvs[idx].second,
-                    evOffset = evOffsets[idx],
-                )
-                _telemetry.value = _telemetry.value.copy(burstCapturedCount = capturedFrames.size)
-                if (capturedFrames.size >= n && results.size >= n) {
-                    deferred.complete(Unit)
+        val listenerOk = runCatching {
+            reader.setOnImageAvailableListener({ r ->
+                val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    val planes = img.planes
+                    if (planes.isEmpty()) return@setOnImageAvailableListener
+                    val plane = planes[0]
+                    val byteBuf = plane.buffer
+                    val copy = ByteArray(byteBuf.remaining())
+                    byteBuf.get(copy)
+                    val idx = frameIdxCounter.coerceIn(0, n - 1)
+                    frameIdxCounter++
+                    capturedFrames += CapturedRawFrame(
+                        buffer = copy,
+                        width = img.width,
+                        height = img.height,
+                        rowStrideBytes = plane.rowStride,
+                        isPackedRaw12 = (img.format == ImageFormat.RAW12),
+                        exposureTimeNs = frameEvs[idx].first,
+                        iso = frameEvs[idx].second,
+                        evOffset = evOffsets[idx],
+                    )
+                    _telemetry.value = _telemetry.value.copy(burstCapturedCount = capturedFrames.size)
+                    if (capturedFrames.size >= n && results.size >= n) {
+                        deferred.complete(Unit)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(tag, "RAW burst frame read failed: ${t.message}")
+                } finally {
+                    runCatching { img.close() }
                 }
-            } finally {
-                img.close()
-            }
-        }, bgHandler)
+            }, handler)
+        }.isSuccess
+        if (!listenerOk) {
+            isCapturing = false
+            return Result.failure(IllegalStateException("RAW reader closed before burst."))
+        }
 
         return runCatching {
             session.captureBurst(
@@ -919,13 +1276,13 @@ class Camera2RawController(private val context: Context) {
                         }
                     }
                 },
-                bgHandler,
+                handler,
             )
             // Scale timeout cleanly for larger bursts (up to 30 frames)
             val timeoutMs = (10_000L + n * 650L).coerceAtMost(35_000L)
             withTimeoutOrNull(timeoutMs) { deferred.await() }
             isCapturing = false
-            reader.setOnImageAvailableListener(null, bgHandler)
+            runCatching { reader.setOnImageAvailableListener(null, handler) }
             _telemetry.value = _telemetry.value.copy(status = CameraStatus.PREVIEWING)
             applySettingsToPreview()
 
@@ -935,7 +1292,7 @@ class Camera2RawController(private val context: Context) {
             capturedFrames.toList() to meta
         }.onFailure {
             isCapturing = false
-            reader.setOnImageAvailableListener(null, bgHandler)
+            runCatching { reader.setOnImageAvailableListener(null, handler) }
             _telemetry.value = _telemetry.value.copy(status = CameraStatus.PREVIEWING)
             applySettingsToPreview()
         }
@@ -948,16 +1305,18 @@ class Camera2RawController(private val context: Context) {
         height: Int,
         settings: SensorSettings,
     ): RawBurstMetadata {
-        val reportedBl = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { p ->
-            val arr = IntArray(4)
-            p.copyTo(arr, 0)
-            FloatArray(4) { arr[it].toFloat() }
-        } ?: floatArrayOf(64f, 64f, 64f, 64f)
+        val reportedBl = runCatching {
+            chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { p ->
+                val arr = IntArray(4)
+                p.copyTo(arr, 0)
+                FloatArray(4) { arr[it].toFloat() }
+            }
+        }.getOrNull() ?: floatArrayOf(64f, 64f, 64f, 64f)
 
         val wl = (if (settings.whiteLevelMode == OverrideMode.MANUAL) {
             settings.whiteLevel.toFloat()
         } else {
-            (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 4095).toFloat()
+            (runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) }.getOrNull() ?: 4095).toFloat()
         }).coerceAtLeast(255f)
 
         val bl = rawBlClamped(
@@ -972,41 +1331,57 @@ class Camera2RawController(private val context: Context) {
             else -> 16
         }
 
-        val cfa = when (chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
+        val cfa = when (runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) }.getOrNull()) {
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> 1
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> 2
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> 3
             else -> 0
         }
 
-        val cm1 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)?.let { t ->
-            FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
-        } ?: floatArrayOf(
+        val cm1 = runCatching {
+            chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)?.let { t ->
+                FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }.takeIf { m ->
+                    m.all { it.isFinite() }
+                }
+            }
+        }.getOrNull() ?: floatArrayOf(
             0.6722f, -0.0635f, -0.0963f,
             -0.4287f, 1.2460f, 0.2028f,
             -0.0908f, 0.2162f, 0.5668f,
         )
-        val cm2 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)?.let { t ->
-            FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
-        }
-        val fm1 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)?.let { t ->
-            FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
-        }
-        val fm2 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)?.let { t ->
-            FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }
-        }
-        val illum1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 21
-        val illum2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 17
+        val cm2 = runCatching {
+            chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)?.let { t ->
+                FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }.takeIf { m ->
+                    m.all { it.isFinite() }
+                }
+            }
+        }.getOrNull()
+        val fm1 = runCatching {
+            chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)?.let { t ->
+                FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }.takeIf { m ->
+                    m.all { it.isFinite() }
+                }
+            }
+        }.getOrNull()
+        val fm2 = runCatching {
+            chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)?.let { t ->
+                FloatArray(9) { i -> t.getElement(i % 3, i / 3).toFloat() }.takeIf { m ->
+                    m.all { it.isFinite() }
+                }
+            }
+        }.getOrNull()
+        val illum1 = runCatching { chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) }.getOrNull() ?: 21
+        val illum2 = runCatching { chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() }.getOrNull() ?: 17
 
         val neutral = if (!settings.autoWhiteBalanceEnabled) {
             val wb = ColorScience.kelvinTintToWbGains(settings.whiteBalanceKelvin, settings.whiteBalanceTint)
             floatArrayOf(1f / wb[0].coerceAtLeast(0.1f), 1f, 1f / wb[2].coerceAtLeast(0.1f))
         } else {
-            val rawPts = result?.get(TotalCaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+            val rawPts = runCatching { result?.get(TotalCaptureResult.SENSOR_NEUTRAL_COLOR_POINT) }.getOrNull()
             if (rawPts != null && rawPts.size >= 3) {
-                val r = rawPts[0].toFloat()
-                val g = rawPts[1].toFloat()
-                val b = rawPts[2].toFloat()
+                val r = runCatching { rawPts[0].toFloat() }.getOrDefault(0f)
+                val g = runCatching { rawPts[1].toFloat() }.getOrDefault(0f)
+                val b = runCatching { rawPts[2].toFloat() }.getOrDefault(0f)
                 if (r.isFinite() && g.isFinite() && b.isFinite() && r > 0.05f && g > 0.05f && b > 0.05f) {
                     floatArrayOf(r, g, b)
                 } else {
@@ -1017,8 +1392,8 @@ class Camera2RawController(private val context: Context) {
             }
         }
 
-        val lscData = result?.get(TotalCaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { map ->
-            runCatching {
+        val lscData = runCatching {
+            result?.get(TotalCaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { map ->
                 val rows = map.rowCount
                 val cols = map.columnCount
                 if (rows >= 2 && cols >= 2) {
@@ -1026,11 +1401,11 @@ class Camera2RawController(private val context: Context) {
                     map.copyGainFactors(gains, 0)
                     LensShadingData(rows = rows, cols = cols, gains = gains)
                 } else null
-            }.getOrNull()
-        }
+            }
+        }.getOrNull()
 
-        val noiseModel = result?.get(TotalCaptureResult.SENSOR_NOISE_PROFILE)?.let { pairs ->
-            runCatching {
+        val noiseModel = runCatching {
+            result?.get(TotalCaptureResult.SENSOR_NOISE_PROFILE)?.let { pairs ->
                 if (pairs.isNotEmpty()) {
                     var sSum = 0.0
                     var oSum = 0.0
@@ -1052,8 +1427,8 @@ class Camera2RawController(private val context: Context) {
                         )
                     } else null
                 } else null
-            }.getOrNull()
-        } ?: com.example.raw.SensorNoiseModel.forIsoFallback(lastIso)
+            }
+        }.getOrNull() ?: com.example.raw.SensorNoiseModel.forIsoFallback(lastIso)
 
         return RawBurstMetadata(
             width = width,
@@ -1144,21 +1519,40 @@ class Camera2RawController(private val context: Context) {
         }
     }
 
-    fun closeCamera() {
-        runCatching { captureSession?.close() }
+    private fun closeCameraLocked() {
+        openGeneration++
+        isCapturing = false
+        activeSurfaceTexture = null
+        val oldSession = captureSession
+        val oldDevice = cameraDevice
+        val oldReader = rawReader
+        val oldSurface = previewSurface
         captureSession = null
-        runCatching { cameraDevice?.close() }
         cameraDevice = null
-        runCatching { rawReader?.close() }
         rawReader = null
-        runCatching { previewSurface?.release() }
         previewSurface = null
+        runCatching { oldSession?.close() }
+        runCatching { oldDevice?.close() }
+        runCatching { oldReader?.close() }
+        runCatching { oldSurface?.release() }
+    }
+
+    fun closeCamera() {
+        synchronized(stateLock) {
+            closeCameraLocked()
+            val cur = _telemetry.value
+            if (cur.status == CameraStatus.OPENING || cur.status == CameraStatus.PREVIEWING) {
+                _telemetry.value = cur.copy(status = CameraStatus.IDLE)
+            }
+        }
     }
 
     fun release() {
         closeCamera()
-        bgThread?.quitSafely()
-        bgThread = null
-        bgHandler = null
+        synchronized(stateLock) {
+            runCatching { bgThread?.quitSafely() }
+            bgThread = null
+            bgHandler = null
+        }
     }
 }

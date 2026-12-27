@@ -40,6 +40,7 @@ object DngExporter {
         dcpProfile: DcpProfile? = null,
         bayerWidth: Int = metadata.width,
         bayerHeight: Int = metadata.height,
+        verifyRoundTrip: Boolean = true,
     ): Triple<ByteArray, Boolean, Int> {
         val w = bayerWidth
         val h = bayerHeight
@@ -52,15 +53,17 @@ object DngExporter {
 
         if (exportMode == ExportMode.LOSSLESS_LJ92_12BIT) {
             imagePayload = Lj92Codec.encodeBayer(bayer12Bit, w, h, bitDepth)
-            val decoded = Lj92Codec.decodeBayer(imagePayload)
-            val maxVal = (1 shl bitDepth) - 1
-            for (i in bayer12Bit.indices) {
-                val orig = (bayer12Bit[i].toInt() and 0xFFFF).coerceAtMost(maxVal)
-                val dec = decoded[i].toInt() and 0xFFFF
-                val diff = kotlin.math.abs(orig - dec)
-                if (diff > maxError) maxError = diff
+            if (verifyRoundTrip) {
+                val decoded = Lj92Codec.decodeBayer(imagePayload)
+                val maxVal = (1 shl bitDepth) - 1
+                for (i in bayer12Bit.indices) {
+                    val orig = (bayer12Bit[i].toInt() and 0xFFFF).coerceAtMost(maxVal)
+                    val dec = decoded[i].toInt() and 0xFFFF
+                    val diff = kotlin.math.abs(orig - dec)
+                    if (diff > maxError) maxError = diff
+                }
+                bitExactVerified = (maxError == 0)
             }
-            bitExactVerified = (maxError == 0)
             compression = 7 // Lossless JPEG (LJ92)
             bitsPerSample = bitDepth
         } else {
@@ -205,6 +208,7 @@ object DngExporter {
         stacked: StackedHdrResult,
         exportMode: ExportMode,
         dcpProfile: DcpProfile? = null,
+        verifyRoundTrip: Boolean = false,
     ): Result<DngExportResult> = runCatching {
         val (dngBytes, verified, maxErr) = buildDngBytes(
             bayer12Bit = stacked.bayer12Bit,
@@ -213,6 +217,7 @@ object DngExporter {
             dcpProfile = dcpProfile,
             bayerWidth = stacked.bayerWidth,
             bayerHeight = stacked.bayerHeight,
+            verifyRoundTrip = verifyRoundTrip,
         )
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

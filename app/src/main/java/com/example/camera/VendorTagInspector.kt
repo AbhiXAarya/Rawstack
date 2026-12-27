@@ -31,38 +31,42 @@ data class DeviceRawCapabilities(
 object VendorTagInspector {
 
     fun inspectDefaultCamera(context: Context): DeviceRawCapabilities? {
-        val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
-        val ids = runCatching { cm.cameraIdList }.getOrNull() ?: return null
-        if (ids.isEmpty()) return null
+        return runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
+            val ids = runCatching { cm.cameraIdList }.getOrNull() ?: return null
+            if (ids.isEmpty()) return null
 
-        val targetId = ids.firstOrNull { id ->
-            runCatching {
-                cm.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-            }.getOrDefault(false)
-        } ?: ids.first()
+            val targetId = ids.firstOrNull { id ->
+                runCatching {
+                    cm.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                }.getOrDefault(false)
+            } ?: ids.first()
 
-        return inspectCamera(cm, targetId)
+            inspectCamera(cm, targetId)
+        }.getOrNull()
     }
 
     fun inspectCamera(cm: CameraManager, cameraId: String): DeviceRawCapabilities {
         val chars = cm.getCameraCharacteristics(cameraId)
-        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val caps = runCatching { chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) }.getOrNull() ?: IntArray(0)
         val supportsRawCap = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val rawSensorSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
-        val raw12Sizes = map?.getOutputSizes(ImageFormat.RAW12)
-        val bestRaw = rawSensorSizes?.maxByOrNull { it.width * it.height }
-            ?: raw12Sizes?.maxByOrNull { it.width * it.height }
+        val map = runCatching { chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }.getOrNull()
+        val rawSensorSizes = runCatching { map?.getOutputSizes(ImageFormat.RAW_SENSOR) }.getOrNull()
+        val raw12Sizes = runCatching { map?.getOutputSizes(ImageFormat.RAW12) }.getOrNull()
+        val bestRaw = rawSensorSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: raw12Sizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
 
-        val blPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        val blPattern = runCatching { chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN) }.getOrNull()
         val blArr = blPattern?.let {
-            val out = IntArray(4)
-            it.copyTo(out, 0)
-            out
+            runCatching {
+                val out = IntArray(4)
+                it.copyTo(out, 0)
+                out
+            }.getOrNull()
         }
-        val whiteLevel = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
-        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+        val whiteLevel = runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) }.getOrNull()
+        val cfa = runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) }.getOrNull()
         val cfaLabel = when (cfa) {
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> "RGGB"
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> "GRBG"
@@ -71,7 +75,7 @@ object VendorTagInspector {
             else -> "Unknown"
         }
 
-        val hwLevel = when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+        val hwLevel = when (runCatching { chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) }.getOrNull()) {
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
             CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
@@ -80,35 +84,39 @@ object VendorTagInspector {
             else -> "UNKNOWN"
         }
 
-        val lensLabel = when (chars.get(CameraCharacteristics.LENS_FACING)) {
+        val lensLabel = when (runCatching { chars.get(CameraCharacteristics.LENS_FACING) }.getOrNull()) {
             CameraCharacteristics.LENS_FACING_BACK -> "Rear Main"
             CameraCharacteristics.LENS_FACING_FRONT -> "Front"
             else -> "External"
         }
 
         val allKeys = ArrayList<InspectedKeyInfo>()
-        chars.keys.forEach { key ->
-            val isVendor = !key.name.startsWith("android.")
-            val preview = runCatching {
-                val v = chars.get(key)
-                formatValue(v)
-            }.getOrDefault("—")
-            allKeys += InspectedKeyInfo(
-                name = key.name,
-                scope = "Characteristics",
-                isVendor = isVendor,
-                valuePreview = preview,
-            )
+        runCatching {
+            chars.keys.forEach { key ->
+                val isVendor = !key.name.startsWith("android.")
+                val preview = runCatching {
+                    val v = chars.get(key)
+                    formatValue(v)
+                }.getOrDefault("—")
+                allKeys += InspectedKeyInfo(
+                    name = key.name,
+                    scope = "Characteristics",
+                    isVendor = isVendor,
+                    valuePreview = preview,
+                )
+            }
         }
 
-        chars.availableCaptureRequestKeys.forEach { key ->
-            val isVendor = !key.name.startsWith("android.")
-            allKeys += InspectedKeyInfo(
-                name = key.name,
-                scope = "CaptureRequest",
-                isVendor = isVendor,
-                valuePreview = if (isVendor) "Writable Vendor Tag" else "Standard AOSP Key",
-            )
+        runCatching {
+            chars.availableCaptureRequestKeys.forEach { key ->
+                val isVendor = !key.name.startsWith("android.")
+                allKeys += InspectedKeyInfo(
+                    name = key.name,
+                    scope = "CaptureRequest",
+                    isVendor = isVendor,
+                    valuePreview = if (isVendor) "Writable Vendor Tag" else "Standard AOSP Key",
+                )
+            }
         }
 
         // Vendor keys first, then alphabetical

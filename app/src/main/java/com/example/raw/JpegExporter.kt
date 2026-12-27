@@ -46,41 +46,47 @@ object JpegExporter {
         val lutMix = settings.lutStrength.coerceIn(0f, 1f)
         val useLut = activeLut != null && lutMix > 0.001f
 
-        for (i in 0 until w * h) {
-            val idx = i * 3
-            val mr = ColorScience.toneMapChannel(rgb[idx + 0], settings.toneMapper)
-            val mg = ColorScience.toneMapChannel(rgb[idx + 1], settings.toneMapper)
-            val mb = ColorScience.toneMapChannel(rgb[idx + 2], settings.toneMapper)
+        ParallelExec.parallelRows(h) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowStart = y * w
+                val rowEnd = rowStart + w
+                for (i in rowStart until rowEnd) {
+                    val idx = i * 3
+                    val mr = ColorScience.toneMapChannel(rgb[idx + 0], settings.toneMapper)
+                    val mg = ColorScience.toneMapChannel(rgb[idx + 1], settings.toneMapper)
+                    val mb = ColorScience.toneMapChannel(rgb[idx + 2], settings.toneMapper)
 
-            var rOut = ColorScience.linearToRec709(mr)
-            var gOut = ColorScience.linearToRec709(mg)
-            var bOut = ColorScience.linearToRec709(mb)
+                    var rOut = ColorScience.linearToRec709(mr)
+                    var gOut = ColorScience.linearToRec709(mg)
+                    var bOut = ColorScience.linearToRec709(mb)
 
-            // Universal punchy vivid Rec.709 polish (skin-safe vibrance + subtle S-curve)
-            val (vr, vg, vb) = ColorScience.applyPunchyVividLook(rOut, gOut, bOut)
-            rOut = vr
-            gOut = vg
-            bOut = vb
+                    // Universal punchy vivid Rec.709 polish (skin-safe vibrance + subtle S-curve)
+                    val (vr, vg, vb) = ColorScience.applyPunchyVividLook(rOut, gOut, bOut)
+                    rOut = vr
+                    gOut = vg
+                    bOut = vb
 
-            if (useLut && activeLut != null) {
-                val (lr, lg, lb) = sampleLut(activeLut, rOut, gOut, bOut)
-                rOut += (lr - rOut) * lutMix
-                gOut += (lg - gOut) * lutMix
-                bOut += (lb - bOut) * lutMix
+                    if (useLut && activeLut != null) {
+                        val (lr, lg, lb) = sampleLut(activeLut, rOut, gOut, bOut)
+                        rOut += (lr - rOut) * lutMix
+                        gOut += (lg - gOut) * lutMix
+                        bOut += (lb - bOut) * lutMix
+                    }
+
+                    // Apply 2D Look Drag Pad Contrast & Saturation identically to RAW -> Rec.709 GPU preview
+                    val (cr, cg, cb) = ColorScience.applyLookContrastSaturation(
+                        rOut, gOut, bOut,
+                        settings.lookContrast,
+                        settings.lookSaturation,
+                    )
+
+                    pixels[i] = Color.rgb(
+                        (cr * 255f).roundToInt().coerceIn(0, 255),
+                        (cg * 255f).roundToInt().coerceIn(0, 255),
+                        (cb * 255f).roundToInt().coerceIn(0, 255),
+                    )
+                }
             }
-
-            // Apply 2D Look Drag Pad Contrast & Saturation identically to RAW -> Rec.709 GPU preview
-            val (cr, cg, cb) = ColorScience.applyLookContrastSaturation(
-                rOut, gOut, bOut,
-                settings.lookContrast,
-                settings.lookSaturation,
-            )
-
-            pixels[i] = Color.rgb(
-                (cr * 255f).roundToInt().coerceIn(0, 255),
-                (cg * 255f).roundToInt().coerceIn(0, 255),
-                (cb * 255f).roundToInt().coerceIn(0, 255),
-            )
         }
 
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
