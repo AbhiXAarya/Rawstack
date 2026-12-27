@@ -65,6 +65,8 @@ data class StackedHdrResult(
     val estimatedUncompressedBytes: Long,
     val processingTimeMs: Long,
     val engineLabel: String,
+    val bayerWidth: Int = width,
+    val bayerHeight: Int = height,
 )
 
 data class Lj92Stats(

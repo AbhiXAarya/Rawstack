@@ -38,9 +38,11 @@ object DngExporter {
         metadata: RawBurstMetadata,
         exportMode: ExportMode,
         dcpProfile: DcpProfile? = null,
+        bayerWidth: Int = metadata.width,
+        bayerHeight: Int = metadata.height,
     ): Triple<ByteArray, Boolean, Int> {
-        val w = metadata.width
-        val h = metadata.height
+        val w = bayerWidth
+        val h = bayerHeight
         val bitDepth = metadata.bitDepth.coerceIn(10, 16)
         val compression: Int
         val bitsPerSample: Int
@@ -166,10 +168,10 @@ object DngExporter {
         entries += TiffEntry(0xC628, 5, 3, neutralOff)             // AsShotNeutral
         entries += TiffEntry(0xC65A, 3, 1, illum1)                 // CalibrationIlluminant1
         if (cm2Off != null) entries += TiffEntry(0xC65B, 3, 1, illum2)
-        if (profNameOff != null && profileNameBytes != null) {
+        if (profNameOff != null) {
             entries += TiffEntry(0xC6F8, 2, profileNameBytes.size, profNameOff)
         }
-        if (curveOff != null && toneCurve != null) {
+        if (curveOff != null) {
             entries += TiffEntry(0xC6FC, 11, toneCurve.size, curveOff)
         }
         if (fm1Off != null) entries += TiffEntry(0xC714, 10, 9, fm1Off)
@@ -206,9 +208,11 @@ object DngExporter {
     ): Result<DngExportResult> = runCatching {
         val (dngBytes, verified, maxErr) = buildDngBytes(
             bayer12Bit = stacked.bayer12Bit,
-            metadata = stacked.metadata,
+            metadata = stacked.metadata.copy(width = stacked.bayerWidth, height = stacked.bayerHeight),
             exportMode = exportMode,
             dcpProfile = dcpProfile,
+            bayerWidth = stacked.bayerWidth,
+            bayerHeight = stacked.bayerHeight,
         )
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

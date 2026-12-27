@@ -22,6 +22,50 @@ enum class CaptureMode(val label: String) {
     PHOTO("Photo"),
 }
 
+enum class BurstExportFormat(val label: String) {
+    JPEG("JPEG"),
+    DNG("DNG"),
+    BOTH("Both"),
+}
+
+enum class AspectRatioOption(val label: String, val ratioW: Float, val ratioH: Float) {
+    RATIO_4_3("4:3", 4f, 3f),
+    RATIO_16_9("16:9", 16f, 9f),
+    RATIO_3_2("3:2", 3f, 2f),
+    RATIO_1_1("1:1", 1f, 1f),
+    ;
+
+    /**
+     * Computes an even-pixel-aligned sensor crop rectangle so Bayer CFA parity
+     * (`RGGB` / `GRBG` / `GBRG` / `BGGR`) is strictly preserved with zero pixel binning.
+     */
+    fun computeEvenSensorCrop(srcW: Int, srcH: Int): SensorCropRect {
+        val targetAspect = ratioW / ratioH
+        val srcAspect = srcW.toFloat() / srcH.coerceAtLeast(1).toFloat()
+        val rawW: Int
+        val rawH: Int
+        if (srcAspect > targetAspect) {
+            rawH = srcH
+            rawW = (srcH * targetAspect).toInt()
+        } else {
+            rawW = srcW
+            rawH = (srcW / targetAspect).toInt()
+        }
+        val cropW = (rawW / 2) * 2
+        val cropH = (rawH / 2) * 2
+        val left = (((srcW - cropW) / 2) / 2) * 2
+        val top = (((srcH - cropH) / 2) / 2) * 2
+        return SensorCropRect(left = left, top = top, width = cropW, height = cropH)
+    }
+}
+
+data class SensorCropRect(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
+)
+
 enum class ToneMapperMode(val id: Int, val label: String, val shortLabel: String, val description: String) {
     AGX(0, "AgX", "AgX", "Troy Sobotka log-domain sigmoid with natural highlight desaturation"),
     AGX_PUNCHY(1, "AgX Punchy", "AgX+", "AgX with deeper toe contrast and vivid midtone separation"),
@@ -42,32 +86,72 @@ enum class WhiteLevelPreset(val label: String, val bitDepth: Int, val value: Int
 }
 
 object FrameCountOptions {
-    val ALL = listOf(3, 5, 8, 12)
+    val ALL = listOf(3, 5, 7, 9, 12, 16, 20, 24, 30)
 }
 
 object EvStepOptions {
-    val ALL = listOf(0.5f, 1.0f, 1.5f, 2.0f, 2.5f)
+    val ALL = listOf(0.3f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f)
+}
+
+object ShutterPresets {
+    // Common shutter speeds in nanoseconds
+    val ALL = listOf(
+        250_000L to "1/4000",
+        500_000L to "1/2000",
+        1_000_000L to "1/1000",
+        2_000_000L to "1/500",
+        4_000_000L to "1/250",
+        8_000_000L to "1/125",
+        16_666_667L to "1/60",
+        33_333_333L to "1/30",
+        66_666_667L to "1/15",
+        125_000_000L to "1/8",
+        250_000_000L to "1/4",
+        500_000_000L to "1/2",
+        1_000_000_000L to "1s",
+    )
+
+    fun format(ns: Long): String {
+        if (ns <= 0L) return "1/100s"
+        val sec = ns / 1_000_000_000.0
+        return if (sec >= 0.45) "${"%.1f".format(sec)}s"
+        else "1/${(1.0 / sec).toInt().coerceAtLeast(1)}s"
+    }
+}
+
+object IsoPresets {
+    val ALL = listOf(50, 100, 200, 400, 800, 1600, 3200, 6400)
 }
 
 data class SensorSettings(
     val captureMode: CaptureMode = CaptureMode.PHOTO,
     val frameCount: Int = 5,
-    val evBracketStep: Float = 1.5f,
+    val evBracketStep: Float = 1.0f,
+    val burstExportFormat: BurstExportFormat = BurstExportFormat.BOTH,
+    val aspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
     val customVendorTagEnabled: Boolean = false,
     val customVendorTagName: String = "org.codeaurora.qcamera3.sensor_mode.sensor_mode",
     val customVendorTagType: VendorTagType = VendorTagType.INT,
     val customVendorTagValue: String = "1",
     val blackLevelMode: OverrideMode = OverrideMode.AUTO,
-    val blackLevelR: Int = 256,
-    val blackLevelGr: Int = 256,
-    val blackLevelGb: Int = 256,
-    val blackLevelB: Int = 256,
-    val whiteLevelMode: OverrideMode = OverrideMode.MANUAL,
+    val blackLevelR: Int = 64,
+    val blackLevelGr: Int = 64,
+    val blackLevelGb: Int = 64,
+    val blackLevelB: Int = 64,
+    // AUTO by default so real 10-bit/12-bit/14-bit sensors never suffer wrong WhiteLevel pink cast!
+    val whiteLevelMode: OverrideMode = OverrideMode.AUTO,
     val whiteLevel: Int = 4095,
     val deghostThreshold: Float = 0.085f,
     val toneMapper: ToneMapperMode = ToneMapperMode.AGX,
     val defaultExportMode: ExportMode = ExportMode.LOSSLESS_LJ92_12BIT,
-    val gpuPreviewEnabled: Boolean = true,
+    // Native Android preview by default; tapping GPU switches to real RAW -> Rec.709 preview!
+    val gpuPreviewEnabled: Boolean = false,
+    val autoExposureEnabled: Boolean = true,
+    val manualIso: Int = 100,
+    val manualShutterNs: Long = 10_000_000L,
+    val autoWhiteBalanceEnabled: Boolean = true,
+    val whiteBalanceKelvin: Int = 5500,
+    val whiteBalanceTint: Float = 0f,
     val temporalDenoiseEnabled: Boolean = true,
     val temporalDenoiseStrength: Float = 0.60f,
     val chromaDenoiseEnabled: Boolean = true,

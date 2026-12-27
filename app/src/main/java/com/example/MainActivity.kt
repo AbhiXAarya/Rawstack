@@ -91,12 +91,21 @@ class MainActivity : ComponentActivity() {
                         onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                         onSelectCaptureMode = { viewModel.setCaptureMode(it) },
                         onShutterPhoto = { useHw -> viewModel.capturePhotoLosslessDng(useHw) },
-                        onShutterBurst = { useHw ->
-                            if (useHw) viewModel.captureBurstAndStack()
-                            else viewModel.loadSyntheticTestBurst()
-                        },
+                        onShutterBurst = { useHw -> viewModel.captureBurstAndStack(useHw) },
                         onToggleGpuPreview = { viewModel.toggleGpuPreview() },
                         onSelectToneMapper = { viewModel.setToneMapper(it) },
+                        onSetFrameCount = { viewModel.setFrameCount(it) },
+                        onSetEvStep = { viewModel.setEvStep(it) },
+                        onSetBurstExportFormat = { viewModel.setBurstExportFormat(it) },
+                        onSetDefaultExportMode = { viewModel.setDefaultExportMode(it) },
+                        onSelectAspectRatio = { viewModel.setAspectRatio(it) },
+                        onUpdateExposure = { autoOn, iso, shutterNs ->
+                            viewModel.updateExposure(autoOn, iso, shutterNs)
+                        },
+                        onUpdateWhiteBalance = { autoOn, kelvin, tint ->
+                            viewModel.updateWhiteBalance(autoOn, kelvin, tint)
+                        },
+                        onBindLiveRawRenderer = { renderer -> viewModel.bindLiveRawRenderer(renderer) },
                         onUpdateNoiseReduction = { tOn, tAmt, cOn, cAmt, lOn, lAmt ->
                             viewModel.updateNoiseReduction(tOn, tAmt, cOn, cAmt, lOn, lAmt)
                         },

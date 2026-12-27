@@ -115,4 +115,56 @@ class RawStackMathTest {
         assertEquals("Kodak Test", parsed.profileName)
         assertEquals(0.8f, parsed.colorMatrix1[0], 0.001f)
     }
+
+    @Test
+    fun aspectRatioCrop_isEvenAlignedAndMatchesTarget() {
+        val srcW = 4000
+        val srcH = 3000
+        for (option in com.example.data.AspectRatioOption.entries) {
+            val crop = option.computeEvenSensorCrop(srcW, srcH)
+            assertEquals("left must be even for CFA parity", 0, crop.left % 2)
+            assertEquals("top must be even for CFA parity", 0, crop.top % 2)
+            assertEquals("width must be even", 0, crop.width % 2)
+            assertEquals("height must be even", 0, crop.height % 2)
+            assertTrue(crop.left >= 0 && crop.top >= 0)
+            assertTrue(crop.left + crop.width <= srcW)
+            assertTrue(crop.top + crop.height <= srcH)
+            val actualRatio = crop.width.toFloat() / crop.height.toFloat()
+            val expectedRatio = option.ratioW / option.ratioH
+            assertEquals(expectedRatio, actualRatio, 0.02f)
+        }
+    }
+
+    @Test
+    fun highlightSafeWb_preventsPinkMagentaClipOnSaturatedHighlights() {
+        val wbGains = floatArrayOf(1.82f, 1.0f, 1.64f)
+        val (rOut, gOut, bOut) = com.example.color.ColorScience.applyHighlightSafeWb(
+            rRaw = 1.0f,
+            gRaw = 1.0f,
+            bRaw = 1.0f,
+            wbGains = wbGains,
+        )
+        // Saturated white MUST stay neutral (R == G == B), never magenta (R=1.82, G=1.0, B=1.64)!
+        assertEquals(gOut, rOut, 0.001f)
+        assertEquals(gOut, bOut, 0.001f)
+
+        val safe = com.example.color.ColorScience.safeWbGainsFromNeutral(floatArrayOf(0f, Float.NaN, 0f))
+        assertTrue(safe.all { it.isFinite() && it in 0.75f..2.8f })
+    }
+
+    @Test
+    fun burstStacker_preservesFullUnbinnedCroppedBayerDimensions() {
+        val settings = com.example.data.SensorSettings(
+            frameCount = 5,
+            aspectRatio = com.example.data.AspectRatioOption.RATIO_16_9,
+        )
+        val (frames, meta) = com.example.raw.RawHdrProcessor.generateSyntheticTestBurst(settings)
+        val expectedCrop = settings.aspectRatio.computeEvenSensorCrop(meta.width, meta.height)
+        val stacked = com.example.raw.RawHdrProcessor.stackBurst(frames, meta, settings)
+        assertEquals("Zero pixel binning: bayerWidth must match cropped sensor width", expectedCrop.width, stacked.bayerWidth)
+        assertEquals("Zero pixel binning: bayerHeight must match cropped sensor height", expectedCrop.height, stacked.bayerHeight)
+        assertEquals(expectedCrop.width * expectedCrop.height, stacked.bayer12Bit.size)
+        val lj92 = Lj92Codec.verifyBitExact(stacked.bayer12Bit, stacked.bayerWidth, stacked.bayerHeight, stacked.metadata.bitDepth)
+        assertTrue("Full-res stacked Bayer must remain bit-exact in LJ92", lj92.isBitExact)
+    }
 }

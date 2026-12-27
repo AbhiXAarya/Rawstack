@@ -1,0 +1,551 @@
+package com.example.gl
+
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.util.Log
+import com.example.color.ColorScience
+import com.example.color.CubeLut3D
+import com.example.color.CubeLutParser
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+/**
+ * Packed real Camera2 Bayer RAW frame delivered directly to the GPU shader for
+ * real-time RAW -> Rec.709 preview when the user toggles the top-bar GPU icon.
+ */
+data class LiveRawFramePacket(
+    val rg8Bytes: ByteArray, // 2 bytes per pixel: R = DN & 0xFF, G = (DN >> 8) & 0xFF
+    val width: Int,
+    val height: Int,
+    val cfaPattern: Int,
+    val blackLevel: FloatArray,
+    val whiteLevel: Float,
+    val wbGains: FloatArray,
+    val camToRec709: FloatArray, // 3x3 row-major
+    val sensorOrientationDeg: Int,
+    val mirrorHorizontal: Boolean,
+)
+
+data class LiveRawPreviewParams(
+    val toneMapperId: Int = 0, // 0=AgX, 2=ACES, 4=Rec.709 pure
+    val lutStrength: Float = 1.0f,
+    val chromaDenoiseStrength: Float = 0.0f,
+    val luminanceDenoiseStrength: Float = 0.0f,
+    val aspectW: Float = 4f,
+    val aspectH: Float = 3f,
+    val exposureGain: Float = 1.0f,
+)
+
+/**
+ * Real-Time OpenGL ES 3.2 RAW Bayer -> Rec.709 Shader Renderer.
+ * Unpacks exact 10/12/14/16-bit single-channel RAW values from a GL_RG8 texture
+ * (100% lossless across Adreno/Mali/PowerVR), runs CFA demosaic, BlackLevel/WhiteLevel
+ * linearization, highlight-safe White Balance + Tint (no pink cast), ColorMatrix -> Rec.709,
+ * optional YCbCr Chroma/Luma NR, Rec.709/AgX/ACES tonemap, and 33³ .cube 3D LUT grading.
+ */
+class LiveRawGlRenderer(
+    private val onRequestRender: () -> Unit,
+) : GLSurfaceView.Renderer {
+
+    private val tag = "LiveRawGlRenderer"
+
+    @Volatile
+    var params: LiveRawPreviewParams = LiveRawPreviewParams()
+
+    @Volatile
+    private var pendingRaw: LiveRawFramePacket? = null
+    private val rawDirty = AtomicBoolean(false)
+
+    @Volatile
+    private var pendingLut: CubeLut3D? = null
+    private val lutDirty = AtomicBoolean(false)
+
+    private var program = 0
+    private var vao = 0
+    private var rawTexId = 0
+    private var lutTexId = 0
+
+    private var hasRaw = false
+    private var rawW = 1
+    private var rawH = 1
+    private var cfaPattern = 0
+    private var blackLevel = floatArrayOf(64f, 64f, 64f, 64f)
+    private var whiteLevel = 4095f
+    private var wbGains = floatArrayOf(1.6f, 1.0f, 1.5f)
+    private var camTo709ColMajor = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    private var rotationDeg = 90
+    private var mirrorX = false
+
+    private var hasLut = false
+    private var lutSize = 2
+    private var lutMin = floatArrayOf(0f, 0f, 0f)
+    private var lutMax = floatArrayOf(1f, 1f, 1f)
+    private var viewW = 1
+    private var viewH = 1
+
+    // Uniforms
+    private var uRawTex = -1
+    private var uLutTex = -1
+    private var uHasRaw = -1
+    private var uRawSize = -1
+    private var uCfa = -1
+    private var uBlackLevel = -1
+    private var uWhiteLevel = -1
+    private var uWbGains = -1
+    private var uCamTo709 = -1
+    private var uToneMapper = -1
+    private var uHasLut = -1
+    private var uLutStrength = -1
+    private var uLutSize = -1
+    private var uLutMin = -1
+    private var uLutMax = -1
+    private var uChromaNr = -1
+    private var uLumaNr = -1
+    private var uExposureGain = -1
+    private var uRotation = -1
+    private var uMirrorX = -1
+    private var uCropScale = -1
+
+    fun submitRawFrame(packet: LiveRawFramePacket) {
+        pendingRaw = packet
+        rawDirty.set(true)
+        onRequestRender()
+    }
+
+    fun setCubeLut(lut: CubeLut3D?) {
+        pendingLut = lut
+        lutDirty.set(true)
+        onRequestRender()
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES30.glClearColor(0.02f, 0.02f, 0.025f, 1f)
+        program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        if (program == 0) {
+            Log.e(tag, "Failed to compile RAW->Rec.709 shader program.")
+            return
+        }
+
+        val quad = floatArrayOf(
+            -1f, -1f, 0f, 1f,
+             1f, -1f, 1f, 1f,
+            -1f,  1f, 0f, 0f,
+             1f,  1f, 1f, 0f,
+        )
+        val vb: FloatBuffer = ByteBuffer.allocateDirect(quad.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .put(quad)
+        vb.position(0)
+
+        val vaoIds = IntArray(1)
+        val vboIds = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaoIds, 0)
+        GLES30.glGenBuffers(1, vboIds, 0)
+        vao = vaoIds[0]
+        GLES30.glBindVertexArray(vao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboIds[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, quad.size * 4, vb, GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+        GLES30.glBindVertexArray(0)
+
+        val texIds = IntArray(2)
+        GLES30.glGenTextures(2, texIds, 0)
+        rawTexId = texIds[0]
+        lutTexId = texIds[1]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+
+        uploadLut(pendingLut)
+        cacheUniforms()
+        if (pendingRaw != null) rawDirty.set(true)
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewW = width.coerceAtLeast(1)
+        viewH = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, viewW, viewH)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        if (program == 0) return
+
+        if (rawDirty.compareAndSet(true, false)) {
+            pendingRaw?.let { uploadRawPacket(it) }
+        }
+        if (lutDirty.compareAndSet(true, false)) {
+            uploadLut(pendingLut)
+        }
+
+        val p = params
+        // Compute UV crop window to keep true display aspect ratio with sensor crop
+        val orientedW = if (rotationDeg == 90 || rotationDeg == 270) rawH.toFloat() else rawW.toFloat()
+        val orientedH = if (rotationDeg == 90 || rotationDeg == 270) rawW.toFloat() else rawH.toFloat()
+        val rawAspect = orientedW / orientedH.coerceAtLeast(1f)
+        val viewAspect = viewW.toFloat() / viewH.toFloat()
+        val cropX = if (rawAspect > viewAspect) viewAspect / rawAspect else 1f
+        val cropY = if (rawAspect > viewAspect) 1f else rawAspect / viewAspect
+
+        GLES30.glUseProgram(program)
+        GLES30.glBindVertexArray(vao)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+        GLES30.glUniform1i(uRawTex, 0)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glUniform1i(uLutTex, 1)
+
+        GLES30.glUniform1i(uHasRaw, if (hasRaw) 1 else 0)
+        GLES30.glUniform2f(uRawSize, rawW.toFloat(), rawH.toFloat())
+        GLES30.glUniform1i(uCfa, cfaPattern)
+        GLES30.glUniform4fv(uBlackLevel, 1, blackLevel, 0)
+        GLES30.glUniform1f(uWhiteLevel, whiteLevel)
+        GLES30.glUniform3fv(uWbGains, 1, wbGains, 0)
+        GLES30.glUniformMatrix3fv(uCamTo709, 1, false, camTo709ColMajor, 0)
+        GLES30.glUniform1i(uToneMapper, p.toneMapperId)
+        GLES30.glUniform1i(uHasLut, if (hasLut) 1 else 0)
+        GLES30.glUniform1f(uLutStrength, p.lutStrength)
+        GLES30.glUniform1f(uLutSize, lutSize.toFloat())
+        GLES30.glUniform3fv(uLutMin, 1, lutMin, 0)
+        GLES30.glUniform3fv(uLutMax, 1, lutMax, 0)
+        GLES30.glUniform1f(uChromaNr, p.chromaDenoiseStrength)
+        GLES30.glUniform1f(uLumaNr, p.luminanceDenoiseStrength)
+        GLES30.glUniform1f(uExposureGain, p.exposureGain)
+        GLES30.glUniform1i(uRotation, rotationDeg)
+        GLES30.glUniform1i(uMirrorX, if (mirrorX) 1 else 0)
+        GLES30.glUniform2f(uCropScale, cropX, cropY)
+
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun uploadRawPacket(pkt: LiveRawFramePacket) {
+        rawW = pkt.width.coerceAtLeast(2)
+        rawH = pkt.height.coerceAtLeast(2)
+        cfaPattern = pkt.cfaPattern
+        blackLevel = pkt.blackLevel.copyOf(4)
+        whiteLevel = pkt.whiteLevel.coerceAtLeast(255f)
+        wbGains = pkt.wbGains.copyOf(3)
+        rotationDeg = pkt.sensorOrientationDeg
+        mirrorX = pkt.mirrorHorizontal
+
+        // Row-major -> GLSL column-major
+        val m = if (pkt.camToRec709.size >= 9) pkt.camToRec709 else ColorScience.identity3x3()
+        camTo709ColMajor = floatArrayOf(
+            m[0], m[3], m[6],
+            m[1], m[4], m[7],
+            m[2], m[5], m[8],
+        )
+
+        val buf = ByteBuffer.allocateDirect(pkt.rg8Bytes.size).order(ByteOrder.nativeOrder())
+        buf.put(pkt.rg8Bytes)
+        buf.position(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RG8,
+            rawW, rawH, 0, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, buf,
+        )
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+        hasRaw = true
+    }
+
+    private fun uploadLut(lut: CubeLut3D?) {
+        val active = lut ?: CubeLutParser.identityLut()
+        hasLut = lut != null
+        lutSize = active.size
+        lutMin = active.domainMin.copyOf(3)
+        lutMax = active.domainMax.copyOf(3)
+        val buf = active.toDirectRgba8Buffer()
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8,
+            active.size, active.size, active.size, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf,
+        )
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+    }
+
+    private fun cacheUniforms() {
+        uRawTex = GLES30.glGetUniformLocation(program, "uRawTex")
+        uLutTex = GLES30.glGetUniformLocation(program, "uCubeLutTex")
+        uHasRaw = GLES30.glGetUniformLocation(program, "uHasRaw")
+        uRawSize = GLES30.glGetUniformLocation(program, "uRawSize")
+        uCfa = GLES30.glGetUniformLocation(program, "uCfa")
+        uBlackLevel = GLES30.glGetUniformLocation(program, "uBlackLevel")
+        uWhiteLevel = GLES30.glGetUniformLocation(program, "uWhiteLevel")
+        uWbGains = GLES30.glGetUniformLocation(program, "uWbGains")
+        uCamTo709 = GLES30.glGetUniformLocation(program, "uCamTo709")
+        uToneMapper = GLES30.glGetUniformLocation(program, "uToneMapper")
+        uHasLut = GLES30.glGetUniformLocation(program, "uHasLut")
+        uLutStrength = GLES30.glGetUniformLocation(program, "uLutStrength")
+        uLutSize = GLES30.glGetUniformLocation(program, "uLutSize")
+        uLutMin = GLES30.glGetUniformLocation(program, "uLutMin")
+        uLutMax = GLES30.glGetUniformLocation(program, "uLutMax")
+        uChromaNr = GLES30.glGetUniformLocation(program, "uChromaNr")
+        uLumaNr = GLES30.glGetUniformLocation(program, "uLumaNr")
+        uExposureGain = GLES30.glGetUniformLocation(program, "uExposureGain")
+        uRotation = GLES30.glGetUniformLocation(program, "uRotation")
+        uMirrorX = GLES30.glGetUniformLocation(program, "uMirrorX")
+        uCropScale = GLES30.glGetUniformLocation(program, "uCropScale")
+    }
+
+    private fun buildProgram(vs: String, fs: String): Int {
+        val vShader = compileShader(GLES30.GL_VERTEX_SHADER, vs)
+        val fShader = compileShader(GLES30.GL_FRAGMENT_SHADER, fs)
+        if (vShader == 0 || fShader == 0) return 0
+        val p = GLES30.glCreateProgram()
+        GLES30.glAttachShader(p, vShader)
+        GLES30.glAttachShader(p, fShader)
+        GLES30.glLinkProgram(p)
+        val ok = IntArray(1)
+        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            Log.e(tag, "Link error: ${GLES30.glGetProgramInfoLog(p)}")
+            GLES30.glDeleteProgram(p)
+            return 0
+        }
+        return p
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val s = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(s, src)
+        GLES30.glCompileShader(s)
+        val ok = IntArray(1)
+        GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            Log.e(tag, "Compile error: ${GLES30.glGetShaderInfoLog(s)}")
+            GLES30.glDeleteShader(s)
+            return 0
+        }
+        return s
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aTex;
+uniform vec2 uCropScale;
+uniform int uRotation;
+uniform int uMirrorX;
+out vec2 vRawUv;
+void main() {
+    vec2 centered = (aTex - 0.5) * uCropScale + 0.5;
+    if (uMirrorX == 1) centered.x = 1.0 - centered.x;
+    vec2 rot;
+    if (uRotation == 90) {
+        rot = vec2(centered.y, 1.0 - centered.x);
+    } else if (uRotation == 180) {
+        rot = vec2(1.0 - centered.x, 1.0 - centered.y);
+    } else if (uRotation == 270) {
+        rot = vec2(1.0 - centered.y, centered.x);
+    } else {
+        rot = centered;
+    }
+    vRawUv = clamp(rot, 0.0, 1.0);
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+        private const val FRAGMENT_SHADER = """#version 300 es
+precision highp float;
+precision highp sampler3D;
+
+in vec2 vRawUv;
+out vec4 fragColor;
+
+uniform sampler2D uRawTex;
+uniform sampler3D uCubeLutTex;
+
+uniform int uHasRaw;
+uniform vec2 uRawSize;
+uniform int uCfa; // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
+uniform vec4 uBlackLevel;
+uniform float uWhiteLevel;
+uniform vec3 uWbGains;
+uniform mat3 uCamTo709;
+uniform int uToneMapper; // 0=AgX, 2=ACES, 4=Rec.709 pure
+uniform int uHasLut;
+uniform float uLutStrength;
+uniform float uLutSize;
+uniform vec3 uLutMin;
+uniform vec3 uLutMax;
+uniform float uChromaNr;
+uniform float uLumaNr;
+uniform float uExposureGain;
+
+int cfaIdx(ivec2 p) {
+    int phase = ((p.y & 1) << 1) | (p.x & 1);
+    if (uCfa == 1) return phase ^ 1;
+    if (uCfa == 2) return phase ^ 2;
+    if (uCfa == 3) return phase ^ 3;
+    return phase;
+}
+
+float fetchLin(ivec2 p) {
+    ivec2 maxP = ivec2(uRawSize) - ivec2(1);
+    ivec2 cp = clamp(p, ivec2(0), maxP);
+    vec2 rg = texelFetch(uRawTex, cp, 0).rg;
+    float dn = floor(rg.r * 255.0 + 0.5) + floor(rg.g * 255.0 + 0.5) * 256.0;
+    int ch = cfaIdx(cp);
+    float bl = (ch == 0) ? uBlackLevel.x : (ch == 1) ? uBlackLevel.y : (ch == 2) ? uBlackLevel.z : uBlackLevel.w;
+    return clamp((dn - bl) / max(1.0, uWhiteLevel - bl), 0.0, 1.0);
+}
+
+vec3 demosaicLinear(ivec2 p) {
+    float c = fetchLin(p);
+    float hAvg = 0.5 * (fetchLin(p + ivec2(-1, 0)) + fetchLin(p + ivec2(1, 0)));
+    float vAvg = 0.5 * (fetchLin(p + ivec2(0, -1)) + fetchLin(p + ivec2(0, 1)));
+    float gAvg = 0.5 * (hAvg + vAvg);
+    float dAvg = 0.25 * (
+        fetchLin(p + ivec2(-1, -1)) + fetchLin(p + ivec2(1, -1)) +
+        fetchLin(p + ivec2(-1,  1)) + fetchLin(p + ivec2(1,  1))
+    );
+    int ch = cfaIdx(p);
+    if (ch == 0) return vec3(c, gAvg, dAvg);
+    if (ch == 1) return vec3(hAvg, c, vAvg);
+    if (ch == 2) return vec3(vAvg, c, hAvg);
+    return vec3(dAvg, gAvg, c);
+}
+
+vec3 highlightSafeWbRec709(vec3 rawRgb) {
+    float rawMax = max(rawRgb.r, max(rawRgb.g, rawRgb.b));
+    vec3 wb = rawRgb * uWbGains;
+    if (rawMax >= 0.88) {
+        float t = clamp((rawMax - 0.88) / 0.12, 0.0, 1.0);
+        float blend = t * t * (3.0 - 2.0 * t);
+        float peak = max(wb.g, min(wb.r, wb.b));
+        wb = mix(wb, vec3(peak), blend);
+    }
+    return max(uCamTo709 * wb, vec3(0.0));
+}
+
+vec3 linearToRec709(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = cl * 4.5;
+    vec3 hi = 1.099 * pow(cl, vec3(0.45)) - 0.099;
+    return mix(lo, hi, step(vec3(0.018), cl));
+}
+
+vec3 acesFilmic(vec3 color) {
+    const mat3 ACESIn = mat3(
+        0.59719, 0.07600, 0.02840,
+        0.35458, 0.90834, 0.13383,
+        0.04823, 0.01566, 0.83777
+    );
+    const mat3 ACESOut = mat3(
+         1.60475, -0.10208, -0.00327,
+        -0.53108,  1.10813, -0.07276,
+        -0.07367, -0.00605,  1.07602
+    );
+    color = ACESIn * max(color, vec3(0.0));
+    vec3 a = color * (color + 0.0245786) - 0.000090537;
+    vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
+    return clamp(ACESOut * (a / b), 0.0, 1.0);
+}
+
+vec3 agxCurve(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4
+         - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+vec3 agxToneMap(vec3 val) {
+    const mat3 agxInset = mat3(
+        0.84247906, 0.04232824, 0.04237565,
+        0.07843360, 0.87846864, 0.07843360,
+        0.07922375, 0.07916613, 0.87914297
+    );
+    const mat3 agxOutset = mat3(
+         1.19687900, -0.05289685, -0.05297163,
+        -0.09802088,  1.15190313, -0.09804345,
+        -0.09902974, -0.09896118,  1.15107368
+    );
+    val = agxInset * max(val, vec3(0.0));
+    val = max(val, vec3(1e-10));
+    val = (log2(val) - (-12.47393)) / (4.026069 - (-12.47393));
+    val = agxCurve(clamp(val, 0.0, 1.0));
+    val = agxOutset * val;
+    return clamp(pow(max(val, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+}
+
+void main() {
+    if (uHasRaw == 0) {
+        fragColor = vec4(0.03, 0.03, 0.035, 1.0);
+        return;
+    }
+
+    ivec2 px = ivec2(vRawUv * uRawSize);
+    vec3 recLin = highlightSafeWbRec709(demosaicLinear(px)) * uExposureGain;
+
+    // Optional fast live bilateral Chroma/Luminance denoise on linear Rec.709
+    if (uChromaNr > 0.02 || uLumaNr > 0.02) {
+        vec3 n1 = highlightSafeWbRec709(demosaicLinear(px + ivec2(2, 0))) * uExposureGain;
+        vec3 n2 = highlightSafeWbRec709(demosaicLinear(px + ivec2(-2, 0))) * uExposureGain;
+        vec3 n3 = highlightSafeWbRec709(demosaicLinear(px + ivec2(0, 2))) * uExposureGain;
+        vec3 n4 = highlightSafeWbRec709(demosaicLinear(px + ivec2(0, -2))) * uExposureGain;
+
+        float y0 = dot(recLin, vec3(0.2126, 0.7152, 0.0722));
+        float y1 = dot(n1, vec3(0.2126, 0.7152, 0.0722));
+        float y2 = dot(n2, vec3(0.2126, 0.7152, 0.0722));
+        float y3 = dot(n3, vec3(0.2126, 0.7152, 0.0722));
+        float y4 = dot(n4, vec3(0.2126, 0.7152, 0.0722));
+
+        float w1 = exp(-abs(y1 - y0) * 12.0);
+        float w2 = exp(-abs(y2 - y0) * 12.0);
+        float w3 = exp(-abs(y3 - y0) * 12.0);
+        float w4 = exp(-abs(y4 - y0) * 12.0);
+        float wSum = 1.0 + w1 + w2 + w3 + w4;
+
+        vec3 avg = (recLin + n1 * w1 + n2 * w2 + n3 * w3 + n4 * w4) / wSum;
+        float yAvg = dot(avg, vec3(0.2126, 0.7152, 0.0722));
+        vec3 chroma0 = recLin - vec3(y0);
+        vec3 chromaAvg = avg - vec3(yAvg);
+        float yOut = mix(y0, yAvg, uLumaNr * 0.8);
+        vec3 cOut = mix(chroma0, chromaAvg, uChromaNr * 0.92);
+        recLin = max(vec3(yOut) + cOut, vec3(0.0));
+    }
+
+    vec3 mapped = (uToneMapper == 2) ? acesFilmic(recLin)
+                : (uToneMapper == 0) ? agxToneMap(recLin)
+                : clamp(recLin, 0.0, 1.0);
+    vec3 displayRgb = linearToRec709(mapped);
+
+    if (uHasLut == 1 && uLutStrength > 0.001) {
+        vec3 span = max(uLutMax - uLutMin, vec3(0.0001));
+        vec3 coord = clamp((displayRgb - uLutMin) / span, 0.0, 1.0);
+        float scale = (uLutSize - 1.0) / uLutSize;
+        float off = 0.5 / uLutSize;
+        vec3 graded = texture(uCubeLutTex, coord * scale + off).rgb;
+        displayRgb = mix(displayRgb, graded, clamp(uLutStrength, 0.0, 1.0));
+    }
+
+    fragColor = vec4(displayRgb, 1.0);
+}
+"""
+    }
+}

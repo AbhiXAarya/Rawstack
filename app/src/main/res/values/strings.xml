@@ -21,9 +21,12 @@
     <string name="cd_deghost">Toggle motion de-ghost mask overlay</string>
     <string name="cd_switch_camera">Switch camera lens</string>
     <string name="cd_close_panel">Close panel</string>
+    <string name="top_hdr">HDR</string>
     <string name="top_lut">LUT</string>
     <string name="top_nr">NR</string>
     <string name="top_gpu">GPU</string>
+    <string name="panel_hdr_title">HDR Burst &amp; Export</string>
+    <string name="panel_exposure_title">Exposure &amp; White Balance</string>
     <string name="panel_luts_title">3D .cube LUTs</string>
     <string name="panel_nr_title">Noise Reduction</string>
     <string name="panel_tonemap_title">Tone Mapping</string>

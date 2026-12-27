@@ -16,6 +16,8 @@ import com.example.color.CubeLutParser
 import com.example.color.DcpProfile
 import com.example.color.DcpProfileParser
 import com.example.color.ImportedLutEntry
+import com.example.data.AspectRatioOption
+import com.example.data.BurstExportFormat
 import com.example.data.CaptureMode
 import com.example.data.ExportMode
 import com.example.data.OverrideMode
@@ -24,8 +26,10 @@ import com.example.data.SensorSettingsRepository
 import com.example.data.ToneMapperMode
 import com.example.data.VendorTagType
 import com.example.gl.HdrRenderParams
+import com.example.gl.LiveRawGlRenderer
 import com.example.raw.DngExportResult
 import com.example.raw.DngExporter
+import com.example.raw.JpegExporter
 import com.example.raw.Lj92Codec
 import com.example.raw.Lj92Stats
 import com.example.raw.RawHdrProcessor
@@ -92,6 +96,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _cameraNotice = MutableStateFlow<String?>(null)
     val cameraNotice: StateFlow<String?> = _cameraNotice.asStateFlow()
+
+    @Volatile
+    private var liveRawRenderer: LiveRawGlRenderer? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -186,8 +193,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         settingsRepo.updateCaptureMode(mode)
     }
 
+    fun setBurstExportFormat(format: BurstExportFormat) = viewModelScope.launch {
+        settingsRepo.updateBurstExportFormat(format)
+    }
+
+    fun setDefaultExportMode(mode: ExportMode) = viewModelScope.launch {
+        settingsRepo.updateExportMode(mode)
+    }
+
+    fun setAspectRatio(ratio: AspectRatioOption) = viewModelScope.launch {
+        settingsRepo.updateAspectRatio(ratio)
+    }
+
+    fun updateExposure(autoEnabled: Boolean, iso: Int, shutterNs: Long) = viewModelScope.launch {
+        settingsRepo.updateExposure(autoEnabled, iso, shutterNs)
+    }
+
+    fun updateWhiteBalance(autoEnabled: Boolean, kelvin: Int, tint: Float) = viewModelScope.launch {
+        settingsRepo.updateWhiteBalance(autoEnabled, kelvin, tint)
+    }
+
+    fun bindLiveRawRenderer(renderer: LiveRawGlRenderer?) {
+        liveRawRenderer = renderer
+        syncLiveRawListener(settings.value.gpuPreviewEnabled)
+    }
+
+    private fun syncLiveRawListener(enabled: Boolean) {
+        val r = liveRawRenderer
+        if (enabled && r != null) {
+            cameraController.setLiveRawListener(true) { pkt -> r.submitRawFrame(pkt) }
+        } else {
+            cameraController.setLiveRawListener(false, null)
+        }
+    }
+
     fun toggleGpuPreview() = viewModelScope.launch {
-        settingsRepo.updateGpuPreviewEnabled(!settings.value.gpuPreviewEnabled)
+        val next = !settings.value.gpuPreviewEnabled
+        settingsRepo.updateGpuPreviewEnabled(next)
+        syncLiveRawListener(next)
     }
 
     fun updateNoiseReduction(
@@ -260,29 +303,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val thumb = RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
                     _lastThumbnail.value = thumb
 
+                    val mode = currentSettings.defaultExportMode
                     _studioState.update {
-                        it.copy(processingProgress = 0.72f, processingLabel = "Encoding Lossless JPEG (LJ92)…")
+                        it.copy(
+                            processingProgress = 0.72f,
+                            processingLabel = if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                                "Encoding Lossless JPEG (LJ92)…"
+                            } else {
+                                "Writing Uncompressed DNG…"
+                            },
+                        )
                     }
                     val lj92Stats = Lj92Codec.verifyBitExact(
                         bayerPixels = stacked.bayer12Bit,
-                        width = stacked.width,
-                        height = stacked.height,
+                        width = stacked.bayerWidth,
+                        height = stacked.bayerHeight,
                         bitDepth = stacked.metadata.bitDepth,
                     )
                     val exportResult = DngExporter.exportToMediaStore(
                         context = appContext,
                         stacked = stacked,
-                        exportMode = ExportMode.LOSSLESS_LJ92_12BIT,
+                        exportMode = mode,
                         dcpProfile = _studioState.value.activeDcp,
                     )
                     val notice = exportResult.fold(
                         onSuccess = { exp ->
                             val mb = "%.2f MB".format(exp.fileSizeBytes / (1024f * 1024f))
-                            val pct = "%.0f%%".format(lj92Stats.compressionRatioPercent)
-                            "Saved Lossless LJ92 DNG · $mb ($pct smaller · err ${exp.maxPixelError})"
+                            val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
+                            if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                                val pct = "%.0f%%".format(lj92Stats.compressionRatioPercent)
+                                "Saved Lossless LJ92 DNG · $dims · $mb ($pct smaller · err ${exp.maxPixelError})"
+                            } else {
+                                "Saved Uncompressed DNG · $dims · $mb"
+                            }
                         },
                         onFailure = { err ->
-                            "LJ92 save failed: ${err.message}"
+                            "DNG save failed: ${err.message}"
                         },
                     )
                     withContext(Dispatchers.Main) {
@@ -315,31 +371,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun captureBurstAndStack() {
+    fun captureBurstAndStack(useHardware: Boolean = true) {
         if (_studioState.value.isProcessing) return
         val currentSettings = settings.value
         _studioState.update {
             it.copy(
                 isProcessing = true,
                 processingProgress = 0.08f,
-                processingLabel = "Capturing ${currentSettings.frameCount}-frame RAW burst…",
+                processingLabel = "Capturing ${currentSettings.frameCount}-frame RAW HDR burst…",
                 errorBanner = null,
                 statusBanner = null,
             )
         }
 
         viewModelScope.launch(Dispatchers.Default) {
-            val captureResult = cameraController.captureRawBurst(currentSettings)
+            val captureResult = if (useHardware) {
+                cameraController.captureRawBurst(currentSettings)
+            } else {
+                Result.success(RawHdrProcessor.generateSyntheticTestBurst(currentSettings))
+            }
             captureResult.fold(
                 onSuccess = { (frames, metadata) ->
-                    runStackingPipeline(frames, metadata, currentSettings)
+                    runStackingPipeline(
+                        frames = frames,
+                        metadata = metadata,
+                        currentSettings = currentSettings,
+                        autoExportBurst = true,
+                        openStudioWhenDone = false,
+                    )
                 },
                 onFailure = { err ->
-                    _studioState.update {
-                        it.copy(
-                            isProcessing = false,
-                            errorBanner = err.message ?: "RAW burst capture failed.",
-                        )
+                    withContext(Dispatchers.Main) {
+                        val msg = err.message ?: "RAW burst capture failed."
+                        _studioState.update {
+                            it.copy(isProcessing = false, errorBanner = msg)
+                        }
+                        _cameraNotice.value = msg
                     }
                 },
             )
@@ -361,7 +428,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.Default) {
             val (frames, metadata) = RawHdrProcessor.generateSyntheticTestBurst(currentSettings)
-            runStackingPipeline(frames, metadata, currentSettings)
+            runStackingPipeline(
+                frames = frames,
+                metadata = metadata,
+                currentSettings = currentSettings,
+                autoExportBurst = false,
+                openStudioWhenDone = true,
+            )
         }
     }
 
@@ -369,6 +442,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         frames: List<com.example.raw.CapturedRawFrame>,
         metadata: com.example.raw.RawBurstMetadata,
         currentSettings: SensorSettings,
+        autoExportBurst: Boolean,
+        openStudioWhenDone: Boolean,
     ) {
         val stacked = RawHdrProcessor.stackBurst(frames, metadata, currentSettings) { prog, label ->
             _studioState.update {
@@ -376,16 +451,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _studioState.update {
-            it.copy(processingProgress = 0.92f, processingLabel = "Verifying bit-exact LJ92 lossless round-trip…")
+            it.copy(processingProgress = 0.84f, processingLabel = "Verifying full-res LJ92 lossless integrity…")
         }
         val lj92Stats = Lj92Codec.verifyBitExact(
             bayerPixels = stacked.bayer12Bit,
-            width = stacked.width,
-            height = stacked.height,
+            width = stacked.bayerWidth,
+            height = stacked.bayerHeight,
             bitDepth = stacked.metadata.bitDepth,
         )
         val thumb = RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
         _lastThumbnail.value = thumb
+
+        var exportedDng: DngExportResult? = null
+        var notice: String? = null
+
+        if (autoExportBurst) {
+            val parts = mutableListOf<String>()
+            val fmt = currentSettings.burstExportFormat
+            if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
+                _studioState.update {
+                    it.copy(processingProgress = 0.90f, processingLabel = "Exporting HDR JPEG…")
+                }
+                val jpgRes = JpegExporter.exportToMediaStore(
+                    context = appContext,
+                    stacked = stacked,
+                    settings = currentSettings,
+                    activeLut = _studioState.value.activeCubeLut,
+                    quality = 98,
+                )
+                jpgRes.fold(
+                    onSuccess = { j ->
+                        val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
+                        parts += "JPEG $mb"
+                    },
+                    onFailure = { err ->
+                        parts += "JPEG err: ${err.message}"
+                    },
+                )
+            }
+            if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
+                val dngMode = currentSettings.defaultExportMode
+                _studioState.update {
+                    it.copy(
+                        processingProgress = 0.95f,
+                        processingLabel = if (dngMode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                            "Exporting Lossless LJ92 DNG…"
+                        } else {
+                            "Exporting Uncompressed DNG…"
+                        },
+                    )
+                }
+                val dngRes = DngExporter.exportToMediaStore(
+                    context = appContext,
+                    stacked = stacked,
+                    exportMode = dngMode,
+                    dcpProfile = _studioState.value.activeDcp,
+                )
+                dngRes.fold(
+                    onSuccess = { d ->
+                        exportedDng = d
+                        val mb = "%.2f MB".format(d.fileSizeBytes / (1024f * 1024f))
+                        val label = if (d.compressionTag == 7) "LJ92 DNG" else "DNG"
+                        parts += "$label $mb"
+                    },
+                    onFailure = { err ->
+                        parts += "DNG err: ${err.message}"
+                    },
+                )
+            }
+            val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
+            notice = "HDR ${stacked.frameCount}F · $dims · ${parts.joinToString(" + ")}"
+        }
+
         withContext(Dispatchers.Main) {
             _studioState.update {
                 it.copy(
@@ -394,10 +531,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     processingLabel = "",
                     stackedResult = stacked,
                     lj92Stats = lj92Stats,
-                    lastExport = null,
+                    lastExport = exportedDng,
+                    statusBanner = notice ?: it.statusBanner,
                 )
             }
-            _currentScreen.value = AppScreen.STUDIO
+            if (notice != null) {
+                _cameraNotice.value = notice
+            }
+            if (openStudioWhenDone) {
+                _currentScreen.value = AppScreen.STUDIO
+            }
         }
     }
 

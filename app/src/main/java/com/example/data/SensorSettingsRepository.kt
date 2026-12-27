@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -50,6 +51,14 @@ class SensorSettingsRepository(private val context: Context) {
         val LUMA_NR_ON = booleanPreferencesKey("luminance_denoise_enabled")
         val LUMA_NR_AMT = floatPreferencesKey("luminance_denoise_strength")
         val LUT_STRENGTH = floatPreferencesKey("lut_strength")
+        val BURST_EXPORT_FORMAT = stringPreferencesKey("burst_export_format")
+        val ASPECT_RATIO = stringPreferencesKey("aspect_ratio_crop")
+        val AE_ENABLED = booleanPreferencesKey("auto_exposure_enabled")
+        val MANUAL_ISO = intPreferencesKey("manual_iso")
+        val MANUAL_SHUTTER_NS = longPreferencesKey("manual_shutter_ns")
+        val AWB_ENABLED = booleanPreferencesKey("auto_wb_enabled")
+        val WB_KELVIN = intPreferencesKey("wb_kelvin")
+        val WB_TINT = floatPreferencesKey("wb_tint")
     }
 
     val settingsFlow: Flow<SensorSettings> = context.sensorSettingsDataStore.data
@@ -59,10 +68,8 @@ class SensorSettingsRepository(private val context: Context) {
         }
         .map { prefs ->
             SensorSettings(
-                frameCount = (prefs[Keys.FRAME_COUNT] ?: 5).let {
-                    if (it in FrameCountOptions.ALL) it else 5
-                },
-                evBracketStep = prefs[Keys.EV_STEP] ?: 1.5f,
+                frameCount = (prefs[Keys.FRAME_COUNT] ?: 5).coerceIn(1, 30),
+                evBracketStep = (prefs[Keys.EV_STEP] ?: 1.0f).coerceIn(0.3f, 3.0f),
                 customVendorTagEnabled = prefs[Keys.VENDOR_ENABLED] ?: false,
                 customVendorTagName = prefs[Keys.VENDOR_NAME]
                     ?: "org.codeaurora.qcamera3.sensor_mode.sensor_mode",
@@ -73,13 +80,13 @@ class SensorSettingsRepository(private val context: Context) {
                 blackLevelMode = runCatching {
                     OverrideMode.valueOf(prefs[Keys.BLACK_MODE] ?: OverrideMode.AUTO.name)
                 }.getOrDefault(OverrideMode.AUTO),
-                blackLevelR = prefs[Keys.BLACK_R] ?: 256,
-                blackLevelGr = prefs[Keys.BLACK_GR] ?: 256,
-                blackLevelGb = prefs[Keys.BLACK_GB] ?: 256,
-                blackLevelB = prefs[Keys.BLACK_B] ?: 256,
+                blackLevelR = prefs[Keys.BLACK_R] ?: 64,
+                blackLevelGr = prefs[Keys.BLACK_GR] ?: 64,
+                blackLevelGb = prefs[Keys.BLACK_GB] ?: 64,
+                blackLevelB = prefs[Keys.BLACK_B] ?: 64,
                 whiteLevelMode = runCatching {
-                    OverrideMode.valueOf(prefs[Keys.WHITE_MODE] ?: OverrideMode.MANUAL.name)
-                }.getOrDefault(OverrideMode.MANUAL),
+                    OverrideMode.valueOf(prefs[Keys.WHITE_MODE] ?: OverrideMode.AUTO.name)
+                }.getOrDefault(OverrideMode.AUTO),
                 whiteLevel = (prefs[Keys.WHITE_LEVEL] ?: 4095).coerceIn(255, 65535),
                 deghostThreshold = (prefs[Keys.DEGHOST_THRESHOLD] ?: 0.085f).coerceIn(0.01f, 0.4f),
                 toneMapper = runCatching {
@@ -95,7 +102,7 @@ class SensorSettingsRepository(private val context: Context) {
                 captureMode = runCatching {
                     CaptureMode.valueOf(prefs[Keys.CAPTURE_MODE] ?: CaptureMode.PHOTO.name)
                 }.getOrDefault(CaptureMode.PHOTO),
-                gpuPreviewEnabled = prefs[Keys.GPU_PREVIEW] ?: true,
+                gpuPreviewEnabled = prefs[Keys.GPU_PREVIEW] ?: false,
                 temporalDenoiseEnabled = prefs[Keys.TEMPORAL_NR_ON] ?: true,
                 temporalDenoiseStrength = (prefs[Keys.TEMPORAL_NR_AMT] ?: 0.60f).coerceIn(0f, 1f),
                 chromaDenoiseEnabled = prefs[Keys.CHROMA_NR_ON] ?: true,
@@ -103,6 +110,18 @@ class SensorSettingsRepository(private val context: Context) {
                 luminanceDenoiseEnabled = prefs[Keys.LUMA_NR_ON] ?: false,
                 luminanceDenoiseStrength = (prefs[Keys.LUMA_NR_AMT] ?: 0.35f).coerceIn(0f, 1f),
                 lutStrength = (prefs[Keys.LUT_STRENGTH] ?: 1.0f).coerceIn(0f, 1f),
+                burstExportFormat = runCatching {
+                    BurstExportFormat.valueOf(prefs[Keys.BURST_EXPORT_FORMAT] ?: BurstExportFormat.BOTH.name)
+                }.getOrDefault(BurstExportFormat.BOTH),
+                aspectRatio = runCatching {
+                    AspectRatioOption.valueOf(prefs[Keys.ASPECT_RATIO] ?: AspectRatioOption.RATIO_4_3.name)
+                }.getOrDefault(AspectRatioOption.RATIO_4_3),
+                autoExposureEnabled = prefs[Keys.AE_ENABLED] ?: true,
+                manualIso = (prefs[Keys.MANUAL_ISO] ?: 100).coerceIn(50, 12800),
+                manualShutterNs = (prefs[Keys.MANUAL_SHUTTER_NS] ?: 10_000_000L).coerceIn(100_000L, 4_000_000_000L),
+                autoWhiteBalanceEnabled = prefs[Keys.AWB_ENABLED] ?: true,
+                whiteBalanceKelvin = (prefs[Keys.WB_KELVIN] ?: 5500).coerceIn(2500, 9000),
+                whiteBalanceTint = (prefs[Keys.WB_TINT] ?: 0f).coerceIn(-50f, 50f),
             )
         }
 
@@ -180,6 +199,26 @@ class SensorSettingsRepository(private val context: Context) {
 
     suspend fun updateLutStrength(strength: Float) = edit { prefs ->
         prefs[Keys.LUT_STRENGTH] = strength.coerceIn(0f, 1f)
+    }
+
+    suspend fun updateBurstExportFormat(format: BurstExportFormat) = edit { prefs ->
+        prefs[Keys.BURST_EXPORT_FORMAT] = format.name
+    }
+
+    suspend fun updateAspectRatio(ratio: AspectRatioOption) = edit { prefs ->
+        prefs[Keys.ASPECT_RATIO] = ratio.name
+    }
+
+    suspend fun updateExposure(autoEnabled: Boolean, iso: Int, shutterNs: Long) = edit { prefs ->
+        prefs[Keys.AE_ENABLED] = autoEnabled
+        prefs[Keys.MANUAL_ISO] = iso.coerceIn(50, 12800)
+        prefs[Keys.MANUAL_SHUTTER_NS] = shutterNs.coerceIn(100_000L, 4_000_000_000L)
+    }
+
+    suspend fun updateWhiteBalance(autoEnabled: Boolean, kelvin: Int, tint: Float) = edit { prefs ->
+        prefs[Keys.AWB_ENABLED] = autoEnabled
+        prefs[Keys.WB_KELVIN] = kelvin.coerceIn(2500, 9000)
+        prefs[Keys.WB_TINT] = tint.coerceIn(-50f, 50f)
     }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {

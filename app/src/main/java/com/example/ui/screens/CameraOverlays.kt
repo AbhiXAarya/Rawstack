@@ -64,9 +64,11 @@ internal val CameraSheetBorder = Color(0x33FFFFFF)
 
 enum class CameraTopPanel {
     NONE,
+    HDR,
     LUT,
     NOISE_REDUCTION,
     TONEMAP,
+    EXPOSURE,
 }
 
 @Composable
@@ -115,7 +117,7 @@ fun LutPickerOverlay(
                         color = if (gpuPreviewEnabled) CameraYellow.copy(alpha = 0.2f) else Color(0x22FFFFFF),
                     ) {
                         Text(
-                            text = if (gpuPreviewEnabled) "GPU LIVE" else "GPU OFF",
+                            text = if (gpuPreviewEnabled) "RAW → REC.709" else "ANDROID PREVIEW",
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                             color = if (gpuPreviewEnabled) CameraYellow else Color(0xFFB0B0B6),
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
