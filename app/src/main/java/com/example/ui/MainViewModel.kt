@@ -183,6 +183,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun navigateTo(screen: AppScreen) {
+        if (screen == AppScreen.STUDIO) {
+            val stacked = _studioState.value.stackedResult
+            if (stacked != null && stacked.linearRadianceRgb.isEmpty() && stacked.bayer12Bit.isNotEmpty()) {
+                if (_studioState.value.isProcessing) return
+                _studioState.update {
+                    it.copy(isProcessing = true, processingProgress = 0.5f, processingLabel = "Preparing HDR Studio preview…")
+                }
+                viewModelScope.launch(Dispatchers.Default) {
+                    val populated = RawHdrProcessor.ensurePreviewRgb(stacked, settings.value)
+                    withContext(Dispatchers.Main) {
+                        _studioState.update {
+                            it.copy(
+                                isProcessing = false,
+                                processingProgress = 1f,
+                                processingLabel = "",
+                                stackedResult = populated,
+                            )
+                        }
+                        _currentScreen.value = AppScreen.STUDIO
+                    }
+                }
+                return
+            }
+        }
         _currentScreen.value = screen
     }
 
@@ -420,11 +444,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.Default) {
             try {
                 var sourceLabel = "Preview"
+                var rawPrepMs = 0L
                 val captureBitmap: Bitmap = if (useHardware) {
                     val activeSettings = currentSettings.copy(frameCount = 1, temporalDenoiseEnabled = false)
                     val rawResult = cameraController.captureSingleRawPhoto(activeSettings)
                     val rawRendered = rawResult.fold(
                         onSuccess = { (frame, meta) ->
+                            val tRaw0 = System.nanoTime()
                             withContext(Dispatchers.Main) {
                                 _studioState.update {
                                     it.copy(
@@ -437,6 +463,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 frames = listOf(frame),
                                 baseMetadata = meta,
                                 settings = activeSettings,
+                                buildPreviewRgb = false,
                             ) { _, _ -> }
                             val rawBmp = JpegExporter.renderFullResFromBayer(stacked, activeSettings, activeLut)
                             val (sensorDeg, isFront) = cameraController.getCurrentSensorOrientation()
@@ -451,6 +478,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 rawBmp
                             }
+                            rawPrepMs = (System.nanoTime() - tRaw0) / 1_000_000L
                             oriented.also { bmp ->
                                 sourceLabel = "${bmp.width}×${bmp.height} RAW"
                             }
@@ -474,7 +502,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val maps = portraitProcessor.processCapture(captureBitmap, rotationDegrees = 0)
                 val modeNote = if (maps.usedDepthModel) "DA3-SMALL + ML Kit" else "ML Kit fallback"
-                val notice = "$sourceLabel · $modeNote (${maps.inferenceTimeMs} ms)"
+                val timePart = if (rawPrepMs > 0L) "raw ${rawPrepMs}ms · ai ${maps.inferenceTimeMs}ms" else "${maps.inferenceTimeMs}ms"
+                val notice = "$sourceLabel · $modeNote ($timePart)"
+                android.util.Log.i("RawStackPerf", "Portrait: $notice")
                 withContext(Dispatchers.Main) {
                     _portraitCaptureResult.value = maps
                     _portraitReviewMessage.value = null
@@ -718,8 +748,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 framesResult.fold(
                     onSuccess = { (frames, meta) ->
+                        val tStack0 = System.nanoTime()
                         val stacked = try {
-                            RawHdrProcessor.stackBurst(frames, meta, activeSettings) { prog, label ->
+                            RawHdrProcessor.stackBurst(
+                                frames = frames,
+                                baseMetadata = meta,
+                                settings = activeSettings,
+                                buildPreviewRgb = false,
+                            ) { prog, label ->
                                 _studioState.update {
                                     it.copy(
                                         processingProgress = 0.18f + prog * 0.45f,
@@ -732,9 +768,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 System.gc()
                                 val single = listOf(frames[frames.size / 2])
                                 RawHdrProcessor.stackBurst(
-                                    single,
-                                    meta,
-                                    activeSettings.copy(frameCount = 1, temporalDenoiseEnabled = false),
+                                    frames = single,
+                                    baseMetadata = meta,
+                                    settings = activeSettings.copy(frameCount = 1, temporalDenoiseEnabled = false),
+                                    buildPreviewRgb = false,
                                 ) { prog, label ->
                                     _studioState.update {
                                         it.copy(
@@ -747,6 +784,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 throw oom
                             }
                         }
+                        val stackMs = (System.nanoTime() - tStack0) / 1_000_000L
 
                         val thumb = runCatching {
                             RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
@@ -756,6 +794,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val fmt = currentSettings.photoExportFormat
                         val mode = currentSettings.defaultExportMode
                         val parts = mutableListOf<String>()
+                        val timingParts = mutableListOf("stack ${stackMs}ms")
                         var lj92Stats: Lj92Stats? = null
                         var savedDng: DngExportResult? = null
 
@@ -763,17 +802,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _studioState.update {
                                 it.copy(processingProgress = 0.70f, processingLabel = "Rendering Rec.709 JPEG…")
                             }
+                            var jpgRenderMs = 0L
+                            var jpgEncodeMs = 0L
+                            var jpgWriteMs = 0L
                             val jpgRes = JpegExporter.exportToMediaStore(
                                 context = appContext,
                                 stacked = stacked,
                                 settings = activeSettings,
                                 activeLut = _studioState.value.activeCubeLut,
                                 quality = 97,
+                                onStageTiming = { rMs, eMs, wMs ->
+                                    jpgRenderMs = rMs
+                                    jpgEncodeMs = eMs
+                                    jpgWriteMs = wMs
+                                },
                             )
                             jpgRes.fold(
                                 onSuccess = { j ->
                                     val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
                                     parts += "JPEG $mb"
+                                    timingParts += "render ${jpgRenderMs}ms"
+                                    timingParts += "jpg ${jpgEncodeMs + jpgWriteMs}ms"
                                 },
                                 onFailure = { err -> parts += "JPEG err: ${err.message}" },
                             )
@@ -790,6 +839,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     },
                                 )
                             }
+                            val tDng0 = System.nanoTime()
                             val exportResult = DngExporter.exportToMediaStore(
                                 context = appContext,
                                 stacked = stacked,
@@ -797,9 +847,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 dcpProfile = _studioState.value.activeDcp,
                                 verifyRoundTrip = false,
                             )
+                            val dngMs = (System.nanoTime() - tDng0) / 1_000_000L
                             exportResult.fold(
                                 onSuccess = { exp ->
                                     savedDng = exp
+                                    timingParts += "dng ${dngMs}ms"
                                     val rawBytes = stacked.bayer12Bit.size * 2L
                                     val ratio = if (rawBytes > 0L) {
                                         ((1f - exp.fileSizeBytes.toFloat() / rawBytes.toFloat()) * 100f).coerceAtLeast(0f)
@@ -824,8 +876,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
 
+                        val totalMs = (System.nanoTime() - tStack0) / 1_000_000L
+                        val perfSummary = "${timingParts.joinToString(" · ")} · total ${totalMs}ms"
+                        android.util.Log.i("RawStackPerf", "Photo (${activePlan.summaryLabel()}): $perfSummary")
                         val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
-                        val notice = "Saved $dims · ${activePlan.summaryLabel()} · ${parts.joinToString(" + ")}"
+                        val notice = "Saved $dims · ${activePlan.summaryLabel()} · ${parts.joinToString(" + ")} ($perfSummary)"
                         withContext(Dispatchers.Main) {
                             _studioState.update {
                                 it.copy(

@@ -44,6 +44,7 @@ object RawHdrProcessor {
         frames: List<CapturedRawFrame>,
         baseMetadata: RawBurstMetadata,
         settings: SensorSettings,
+        buildPreviewRgb: Boolean = true,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): StackedHdrResult {
         val startMs = System.nanoTime()
@@ -117,8 +118,8 @@ object RawHdrProcessor {
         // Unpack reference frame at FULL native cropped resolution (zero pixel binning!)
         val refLinear = unpackCropLinear(refFrameData, crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern)
 
-        // Capture untouched preview reference BEFORE in-place temporal merge
-        val previewRefBayer: FloatArray? = if (frames.size > 1) {
+        // Capture untouched preview reference BEFORE in-place temporal merge (only when preview RGB is requested)
+        val previewRefBayer: FloatArray? = if (buildPreviewRgb && frames.size > 1) {
             if (previewStep == 1) refLinear.copyOf() else downsampleBayerEven(refLinear, fullW, fullH, pW, pH, previewStep)
         } else {
             null
@@ -199,23 +200,35 @@ object RawHdrProcessor {
                 mergedCount++
             }
 
-            // Merge directly in-place into refLinear to save an entire full-res FloatArray!
+            // Merge directly in-place into refLinear in parallel to save an entire full-res FloatArray!
             val invCount = 1f / mergedCount.coerceAtLeast(1).toFloat()
             if (accumHighlightSum != null && accumHighlightW != null) {
-                for (i in 0 until totalPx) {
-                    val baseV = refLinear[i]
-                    var v = baseV + accumDelta[i] * invCount
-                    val hw = accumHighlightW[i]
-                    if (hw > 1e-4f) {
-                        val hVal = accumHighlightSum[i] / hw
-                        val blend = ((baseV - 0.89f) / 0.08f).coerceIn(0f, 1f)
-                        v = v * (1f - blend) + hVal * blend
+                ParallelExec.parallelRows(fullH) { yStart, yEnd ->
+                    for (y in yStart until yEnd) {
+                        val rowStart = y * fullW
+                        val rowEnd = rowStart + fullW
+                        for (i in rowStart until rowEnd) {
+                            val baseV = refLinear[i]
+                            var v = baseV + accumDelta[i] * invCount
+                            val hw = accumHighlightW[i]
+                            if (hw > 1e-4f) {
+                                val hVal = accumHighlightSum[i] / hw
+                                val blend = ((baseV - 0.89f) / 0.08f).coerceIn(0f, 1f)
+                                v = v * (1f - blend) + hVal * blend
+                            }
+                            refLinear[i] = max(0f, v)
+                        }
                     }
-                    refLinear[i] = max(0f, v)
                 }
             } else {
-                for (i in 0 until totalPx) {
-                    refLinear[i] = max(0f, refLinear[i] + accumDelta[i] * invCount)
+                ParallelExec.parallelRows(fullH) { yStart, yEnd ->
+                    for (y in yStart until yEnd) {
+                        val rowStart = y * fullW
+                        val rowEnd = rowStart + fullW
+                        for (i in rowStart until rowEnd) {
+                            refLinear[i] = max(0f, refLinear[i] + accumDelta[i] * invCount)
+                        }
+                    }
                 }
             }
             mergedBayer = refLinear
@@ -247,7 +260,33 @@ object RawHdrProcessor {
         onProgress(0.75f, "Re-mosaicing full-res ${fullW}×${fullH} ${bitDepth}-bit Bayer DNG…")
         val bayer12Bit = remosaicToBayer(mergedBayer, fullW, fullH, metadata)
 
-        // Step 3: Build crisp preview RGB buffer (capped at 1440px only for GL display & JPEG speed)
+        // Step 3: Optionally build crisp preview RGB buffer (skipped when caller renders straight from bayer12Bit!)
+        if (!buildPreviewRgb) {
+            val elapsedMs = (System.nanoTime() - startMs) / 1_000_000L
+            onProgress(1f, "Ready (${fullW}×${fullH} full-res)")
+            return StackedHdrResult(
+                width = 0,
+                height = 0,
+                linearRadianceRgb = FloatArray(0),
+                baseReferenceRgb = FloatArray(0),
+                bayer12Bit = bayer12Bit,
+                motionMask = ByteArray(0),
+                metadata = metadata,
+                frameCount = frames.size,
+                referenceFrameIndex = refIdx,
+                referenceSharpnessScore = bestSharp,
+                histogramR = IntArray(64),
+                histogramG = IntArray(64),
+                histogramB = IntArray(64),
+                staticPixelPercent = (staticCount.toFloat() / totalPx) * 100f,
+                estimatedUncompressedBytes = fullW.toLong() * fullH * 2L + 4096L,
+                processingTimeMs = elapsedMs,
+                engineLabel = if (NativeRawEngine.isLoaded) "HDR+ DCT · LJ92" else "HDR+ DCT · Full-Res",
+                bayerWidth = fullW,
+                bayerHeight = fullH,
+            )
+        }
+
         val previewMergedBayer = if (previewStep == 1) mergedBayer else downsampleBayerEven(mergedBayer, fullW, fullH, pW, pH, previewStep)
 
         onProgress(0.84f, "Demosaicing Rec.709 preview & applying Chroma/Luma NR…")
@@ -267,7 +306,7 @@ object RawHdrProcessor {
             demosaicToRec709(previewRefBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
         }
 
-        // Multi-scale wavelet Luminance + two-stage leak-free Chroma Noise Reduction
+        // Multi-scale separable wavelet Luminance + leak-free Chroma Noise Reduction
         if (settings.chromaDenoiseEnabled || settings.luminanceDenoiseEnabled) {
             onProgress(0.90f, "Wavelet Luma & leak-free Chroma NR…")
             ProNoiseEngine.applyProYcbcrDenoise(
@@ -280,14 +319,22 @@ object RawHdrProcessor {
             )
         }
 
-        val previewMotionMask = ByteArray(pW * pH) { idx ->
-            if (minMotionSub == null) 255.toByte()
-            else {
-                val py = idx / pW
-                val px = idx % pW
-                val sy = ((py * previewStep) / 2).coerceIn(0, (subH - 1).coerceAtLeast(0))
-                val sx = ((px * previewStep) / 2).coerceIn(0, (subW - 1).coerceAtLeast(0))
-                minMotionSub[sy * subW + sx]
+        val previewMotionMask = ByteArray(pW * pH)
+        if (minMotionSub == null) {
+            previewMotionMask.fill(255.toByte())
+        } else {
+            val maxSy = (subH - 1).coerceAtLeast(0)
+            val maxSx = (subW - 1).coerceAtLeast(0)
+            ParallelExec.parallelRows(pH) { yStart, yEnd ->
+                for (py in yStart until yEnd) {
+                    val sy = ((py * previewStep) / 2).coerceIn(0, maxSy)
+                    val sRow = sy * subW
+                    val dRow = py * pW
+                    for (px in 0 until pW) {
+                        val sx = ((px * previewStep) / 2).coerceIn(0, maxSx)
+                        previewMotionMask[dRow + px] = minMotionSub[sRow + sx]
+                    }
+                }
             }
         }
 
@@ -328,6 +375,104 @@ object RawHdrProcessor {
         )
     }
 
+    /**
+     * Lazily populates HDR Studio preview RGB buffers from full-res `bayer12Bit` when a shot was
+     * captured with `buildPreviewRgb = false` (e.g., fast Photo capture).
+     */
+    fun ensurePreviewRgb(
+        stacked: StackedHdrResult,
+        settings: SensorSettings,
+    ): StackedHdrResult {
+        if (stacked.linearRadianceRgb.isNotEmpty() && stacked.width > 0 && stacked.height > 0) {
+            return stacked
+        }
+        val fullW = stacked.bayerWidth
+        val fullH = stacked.bayerHeight
+        val bayerShort = stacked.bayer12Bit
+        if (fullW < 4 || fullH < 4 || bayerShort.size < fullW * fullH) return stacked
+
+        val meta = stacked.metadata
+        val previewStep = computeEvenPreviewStep(fullW, fullH, maxDim = 1280)
+        val pW = (((fullW / previewStep) / 2) * 2).coerceAtLeast(2)
+        val pH = (((fullH / previewStep) / 2) * 2).coerceAtLeast(2)
+        val bl = meta.blackLevel
+        val wl = meta.whiteLevel
+        val cfa = meta.cfaPattern
+        val previewBayer = FloatArray(pW * pH)
+
+        ParallelExec.parallelRows(pH) { yStart, yEnd ->
+            val yAligned = yStart and -2
+            var dy = yAligned
+            while (dy < yEnd) {
+                val sy0 = (dy * previewStep).coerceAtMost(fullH - 2)
+                for (dx in 0 until pW step 2) {
+                    val sx0 = (dx * previewStep).coerceAtMost(fullW - 2)
+                    val s00 = sy0 * fullW + sx0
+                    val s10 = (sy0 + 1) * fullW + sx0
+                    val c00 = cfaChannelIndex(0, 0, cfa)
+                    val c01 = cfaChannelIndex(1, 0, cfa)
+                    val c10 = cfaChannelIndex(0, 1, cfa)
+                    val c11 = cfaChannelIndex(1, 1, cfa)
+                    previewBayer[dy * pW + dx] = (((bayerShort[s00].toInt() and 0xFFFF) - bl[c00]) / max(1f, wl - bl[c00])).coerceIn(0f, 1f)
+                    previewBayer[dy * pW + dx + 1] = (((bayerShort[s00 + 1].toInt() and 0xFFFF) - bl[c01]) / max(1f, wl - bl[c01])).coerceIn(0f, 1f)
+                    previewBayer[(dy + 1) * pW + dx] = (((bayerShort[s10].toInt() and 0xFFFF) - bl[c10]) / max(1f, wl - bl[c10])).coerceIn(0f, 1f)
+                    previewBayer[(dy + 1) * pW + dx + 1] = (((bayerShort[s10 + 1].toInt() and 0xFFFF) - bl[c11]) / max(1f, wl - bl[c11])).coerceIn(0f, 1f)
+                }
+                dy += 2
+            }
+        }
+
+        val wbGains = if (settings.autoWhiteBalanceEnabled) {
+            ColorScience.safeWbGainsFromNeutral(meta.asShotNeutral)
+        } else {
+            ColorScience.kelvinTintToWbGains(settings.whiteBalanceKelvin, settings.whiteBalanceTint)
+        }
+        val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
+            colorMatrix1 = meta.colorMatrix1,
+            colorMatrix2 = meta.colorMatrix2,
+            forwardMatrix1 = meta.forwardMatrix1,
+            forwardMatrix2 = meta.forwardMatrix2,
+            illuminant1 = meta.calibrationIlluminant1,
+            illuminant2 = meta.calibrationIlluminant2,
+            wbGains = wbGains,
+        )
+        val mergedRgb = demosaicToRec709(previewBayer, pW, pH, cfa, wbGains, camTo709)
+        val baseRgb = mergedRgb.copyOf()
+
+        if (settings.chromaDenoiseEnabled || settings.luminanceDenoiseEnabled) {
+            val activeNoiseModel = meta.noiseModel ?: SensorNoiseModel.forIsoFallback(meta.iso)
+            ProNoiseEngine.applyProYcbcrDenoise(
+                rgb = mergedRgb,
+                w = pW,
+                h = pH,
+                chromaStrength = if (settings.chromaDenoiseEnabled) settings.chromaDenoiseStrength else 0f,
+                lumaStrength = if (settings.luminanceDenoiseEnabled) settings.luminanceDenoiseStrength else 0f,
+                noiseModel = activeNoiseModel,
+            )
+        }
+
+        val histR = IntArray(64)
+        val histG = IntArray(64)
+        val histB = IntArray(64)
+        val hStride = max(1, (pW * pH) / 20_000)
+        for (i in 0 until pW * pH step hStride) {
+            histR[mapHistBin(mergedRgb[i * 3 + 0])]++
+            histG[mapHistBin(mergedRgb[i * 3 + 1])]++
+            histB[mapHistBin(mergedRgb[i * 3 + 2])]++
+        }
+
+        return stacked.copy(
+            width = pW,
+            height = pH,
+            linearRadianceRgb = mergedRgb,
+            baseReferenceRgb = baseRgb,
+            motionMask = ByteArray(pW * pH) { 255.toByte() },
+            histogramR = histR,
+            histogramG = histG,
+            histogramB = histB,
+        )
+    }
+
     private fun exposureHatWeight(sampleRaw: Float, evScale: Float): Float {
         if (sampleRaw >= 0.96f && evScale > 1.05f) return 0.015f
         return max(0.05f, 1f - abs(sampleRaw - 0.45f) * 1.65f)
@@ -353,14 +498,22 @@ object RawHdrProcessor {
      */
     private fun downsampleBayerEven(src: FloatArray, srcW: Int, srcH: Int, dstW: Int, dstH: Int, step: Int): FloatArray {
         val out = FloatArray(dstW * dstH)
-        for (dy in 0 until dstH step 2) {
-            val sy0 = (dy * step).coerceAtMost(srcH - 2)
-            for (dx in 0 until dstW step 2) {
-                val sx0 = (dx * step).coerceAtMost(srcW - 2)
-                out[dy * dstW + dx] = src[sy0 * srcW + sx0]
-                out[dy * dstW + dx + 1] = src[sy0 * srcW + sx0 + 1]
-                out[(dy + 1) * dstW + dx] = src[(sy0 + 1) * srcW + sx0]
-                out[(dy + 1) * dstW + dx + 1] = src[(sy0 + 1) * srcW + sx0 + 1]
+        ParallelExec.parallelRows(dstH) { yStart, yEnd ->
+            var dy = yStart and -2
+            while (dy < yEnd) {
+                val sy0 = (dy * step).coerceAtMost(srcH - 2)
+                val sRow0 = sy0 * srcW
+                val sRow1 = (sy0 + 1) * srcW
+                val dRow0 = dy * dstW
+                val dRow1 = (dy + 1) * dstW
+                for (dx in 0 until dstW step 2) {
+                    val sx0 = (dx * step).coerceAtMost(srcW - 2)
+                    out[dRow0 + dx] = src[sRow0 + sx0]
+                    out[dRow0 + dx + 1] = src[sRow0 + sx0 + 1]
+                    out[dRow1 + dx] = src[sRow1 + sx0]
+                    out[dRow1 + dx + 1] = src[sRow1 + sx0 + 1]
+                }
+                dy += 2
             }
         }
         return out

@@ -120,7 +120,9 @@ object JpegExporter {
         settings: SensorSettings,
         activeLut: CubeLut3D?,
         quality: Int = 97,
+        onStageTiming: ((renderMs: Long, encodeMs: Long, writeMs: Long) -> Unit)? = null,
     ): Result<JpegExportResult> = runCatching {
+        val t0 = System.nanoTime()
         val useFullResBayer = stacked.bayer12Bit.isNotEmpty() &&
             stacked.bayerWidth >= 16 &&
             stacked.bayerHeight >= 16 &&
@@ -136,6 +138,7 @@ object JpegExporter {
         } else {
             renderFromPreviewRgb(stacked, settings, activeLut)
         }
+        val t1 = System.nanoTime()
 
         val w = bmp.width
         val h = bmp.height
@@ -146,6 +149,7 @@ object JpegExporter {
             initialQuality = quality.coerceIn(90, 100),
         )
         bmp.recycle()
+        val t2 = System.nanoTime()
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val displayName = "RAWSTACK_${stamp}_HDR_${stacked.frameCount}F.jpg"
@@ -175,6 +179,12 @@ object JpegExporter {
             val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
         }
+        val t3 = System.nanoTime()
+        onStageTiming?.invoke(
+            (t1 - t0) / 1_000_000L,
+            (t2 - t1) / 1_000_000L,
+            (t3 - t2) / 1_000_000L,
+        )
 
         JpegExportResult(
             displayName = displayName,
@@ -345,23 +355,18 @@ object JpegExporter {
                     val xM = if (x > 0) x - 1 else 0
                     val xP = if (x < w - 1) x + 1 else w - 1
 
-                    val phase = yOdd or (x and 1)
-                    val ch = when (cfa) {
-                        1 -> phase xor 1 // GRBG
-                        2 -> phase xor 2 // GBRG
-                        3 -> phase xor 3 // BGGR
-                        else -> phase    // RGGB
-                    }
-                    val phaseL = yOdd or (xM and 1)
-                    val chL = when (cfa) { 1 -> phaseL xor 1; 2 -> phaseL xor 2; 3 -> phaseL xor 3; else -> phaseL }
-                    val phaseR = yOdd or (xP and 1)
-                    val chR = when (cfa) { 1 -> phaseR xor 1; 2 -> phaseR xor 2; 3 -> phaseR xor 3; else -> phaseR }
+                    val xOdd = x and 1
+                    val xMOdd = xM and 1
+                    val xPOdd = xP and 1
                     val yMOdd = (yM and 1) shl 1
-                    val phaseU = yMOdd or (x and 1)
-                    val chU = when (cfa) { 1 -> phaseU xor 1; 2 -> phaseU xor 2; 3 -> phaseU xor 3; else -> phaseU }
                     val yPOdd = (yP and 1) shl 1
-                    val phaseD = yPOdd or (x and 1)
-                    val chD = when (cfa) { 1 -> phaseD xor 1; 2 -> phaseD xor 2; 3 -> phaseD xor 3; else -> phaseD }
+                    val cfaMask = cfa and 3
+
+                    val ch = (yOdd or xOdd) xor cfaMask
+                    val chL = (yOdd or xMOdd) xor cfaMask
+                    val chR = (yOdd or xPOdd) xor cfaMask
+                    val chU = (yMOdd or xOdd) xor cfaMask
+                    val chD = (yPOdd or xOdd) xor cfaMask
 
                     val c = normAt(rowOff + x, ch)
                     val nL = normAt(rowOff + xM, chL)
@@ -375,10 +380,10 @@ object JpegExporter {
                     val gRaw: Float
                     val bRaw: Float
                     if (ch == 0 || ch == 3) {
-                        val pUL = yMOdd or (xM and 1); val cUL = when (cfa) { 1 -> pUL xor 1; 2 -> pUL xor 2; 3 -> pUL xor 3; else -> pUL }
-                        val pUR = yMOdd or (xP and 1); val cUR = when (cfa) { 1 -> pUR xor 1; 2 -> pUR xor 2; 3 -> pUR xor 3; else -> pUR }
-                        val pDL = yPOdd or (xM and 1); val cDL = when (cfa) { 1 -> pDL xor 1; 2 -> pDL xor 2; 3 -> pDL xor 3; else -> pDL }
-                        val pDR = yPOdd or (xP and 1); val cDR = when (cfa) { 1 -> pDR xor 1; 2 -> pDR xor 2; 3 -> pDR xor 3; else -> pDR }
+                        val cUL = (yMOdd or xMOdd) xor cfaMask
+                        val cUR = (yMOdd or xPOdd) xor cfaMask
+                        val cDL = (yPOdd or xMOdd) xor cfaMask
+                        val cDR = (yPOdd or xPOdd) xor cfaMask
                         val diagAvg = 0.25f * (
                             normAt(rowM + xM, cUL) + normAt(rowM + xP, cUR) +
                                 normAt(rowP + xM, cDL) + normAt(rowP + xP, cDR)
