@@ -15,6 +15,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -101,19 +103,25 @@ import com.example.camera.LiveHistogramData
 import com.example.color.CubeLut3D
 import com.example.color.ImportedLutEntry
 import com.example.data.AspectRatioOption
+import com.example.data.BokehStyle
 import com.example.data.BurstExportFormat
 import com.example.data.CaptureMode
 import com.example.data.ExportMode
 import com.example.data.GridOverlayMode
 import com.example.data.SensorSettings
 import com.example.data.ToneMapperMode
+import com.example.gl.BokehGlSurfaceView
+import com.example.gl.BokehRenderParams
+import com.example.gl.BokehRenderer
 import com.example.gl.LiveRawGlRenderer
 import com.example.gl.LiveRawGlSurfaceView
 import com.example.gl.LiveRawPreviewParams
+import com.example.portrait.PortraitProcessor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun ViewfinderScreen(
@@ -173,14 +181,27 @@ fun ViewfinderScreen(
     onChangeLookStyle: (contrast: Float, saturation: Float) -> Unit,
     onOpenStudio: () -> Unit,
     onOpenSettings: () -> Unit,
+    portraitProcessor: PortraitProcessor,
+    portraitApertureFStop: Float,
+    portraitBokehStyle: BokehStyle,
+    portraitFocusPoint: Pair<Float, Float>,
+    portraitEngineProvider: String,
+    onChangePortraitAperture: (Float) -> Unit,
+    onSelectPortraitBokehStyle: (BokehStyle) -> Unit,
+    onSetPortraitFocusPoint: (Float, Float) -> Unit,
+    onShutterPortrait: (Bitmap?) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var textureRef by remember { mutableStateOf<SurfaceTexture?>(null) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var bokehRendererRef by remember { mutableStateOf<BokehRenderer?>(null) }
     var viewfinderSize by remember { mutableStateOf(IntSize(1, 1)) }
     var activePanel by remember { mutableStateOf(CameraTopPanel.NONE) }
     var zoomExpanded by remember { mutableStateOf(false) }
+
+    val isPortrait = settings.captureMode == CaptureMode.PORTRAIT
+    val useRawGpuPreview = settings.gpuPreviewEnabled && !isPortrait
 
     // Photo mode pro interactive states
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
@@ -210,8 +231,17 @@ fun ViewfinderScreen(
             delay(85)
             shutterFlashAlpha = 0f
         }
-        if (settings.captureMode == CaptureMode.PHOTO) onShutterPhoto(canHardwareCapture)
-        else onShutterBurst(canHardwareCapture)
+        when (settings.captureMode) {
+            CaptureMode.PHOTO -> onShutterPhoto(canHardwareCapture)
+            CaptureMode.BURST -> onShutterBurst(canHardwareCapture)
+            CaptureMode.PORTRAIT -> {
+                val snap = runCatching {
+                    val tv = textureViewRef
+                    if (tv != null && tv.isAvailable) tv.getBitmap() else null
+                }.getOrNull()
+                onShutterPortrait(snap)
+            }
+        }
     }
 
     fun startShutterSequence() {
@@ -279,6 +309,83 @@ fun ViewfinderScreen(
         }
     }
 
+    // Stage A: Ultra-light live Portrait viewfinder loop (ML Kit STREAM_MODE only, zero DA3-SMALL)
+    LaunchedEffect(isPortrait, hasCameraPermission, isProcessing, bokehRendererRef) {
+        val renderer = bokehRendererRef
+        if (!isPortrait || !hasCameraPermission || isProcessing || renderer == null) {
+            return@LaunchedEffect
+        }
+        val pool = arrayOfNulls<Bitmap>(4)
+        var poolW = 0
+        var poolH = 0
+        var lastGlSlot = -1
+        var mlKitSlot = -1
+        var mlKitSubmittedAt = 0L
+
+        while (isActive) {
+            val tv = textureViewRef
+            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                val vw = tv.width
+                val vh = tv.height
+                val scale = (720f / maxOf(vw, vh).toFloat()).coerceAtMost(1f)
+                val targetW = (vw * scale).roundToInt().coerceAtLeast(240)
+                val targetH = (vh * scale).roundToInt().coerceAtLeast(240)
+                if (targetW != poolW || targetH != poolH) {
+                    for (i in pool.indices) pool[i] = null
+                    poolW = targetW
+                    poolH = targetH
+                    lastGlSlot = -1
+                    mlKitSlot = -1
+                }
+
+                val now = System.currentTimeMillis()
+                if (mlKitSlot >= 0 && now - mlKitSubmittedAt > 400L) {
+                    mlKitSlot = -1
+                }
+
+                var pickIdx = -1
+                for (i in pool.indices) {
+                    if (i != lastGlSlot && i != mlKitSlot) {
+                        pickIdx = i
+                        break
+                    }
+                }
+                if (pickIdx < 0) pickIdx = 0
+
+                val bmp = pool[pickIdx] ?: Bitmap.createBitmap(
+                    targetW,
+                    targetH,
+                    Bitmap.Config.ARGB_8888,
+                ).also { pool[pickIdx] = it }
+
+                val ok = runCatching {
+                    tv.getBitmap(bmp)
+                    true
+                }.getOrDefault(false)
+
+                if (ok) {
+                    lastGlSlot = pickIdx
+                    renderer.submitLiveImage(bmp)
+
+                    if (mlKitSlot < 0) {
+                        val slotForCallback = pickIdx
+                        val submitted = portraitProcessor.processLiveFrame(bmp, 0) { mask ->
+                            renderer.submitLiveMask(mask.maskData, mask.width, mask.height)
+                            if (mlKitSlot == slotForCallback) {
+                                mlKitSlot = -1
+                            }
+                        }
+                        if (submitted) {
+                            mlKitSlot = slotForCallback
+                            mlKitSubmittedAt = now
+                        }
+                    }
+                }
+            }
+            delay(33L)
+        }
+    }
+
     LaunchedEffect(cameraNotice) {
         if (cameraNotice != null) {
             delay(4000)
@@ -330,6 +437,22 @@ fun ViewfinderScreen(
             splitRatio = if (splitCompareActive && !holdingBypass) splitRatio else 0f,
             lookContrast = settings.lookContrast,
             lookSaturation = settings.lookSaturation,
+        )
+    }
+
+    val bokehParams = remember(
+        portraitApertureFStop,
+        portraitBokehStyle,
+        portraitFocusPoint,
+    ) {
+        BokehRenderParams(
+            apertureFStop = portraitApertureFStop,
+            focusX = portraitFocusPoint.first,
+            focusY = portraitFocusPoint.second,
+            bokehStyle = portraitBokehStyle,
+            sampleCount = BokehRenderer.LIVE_SAMPLE_COUNT,
+            liveMaskOnly = true,
+            mirrorHorizontal = false,
         )
     }
 
@@ -428,7 +551,7 @@ fun ViewfinderScreen(
                 .weight(1f)
                 .background(Color(0xFF0A0A0C))
                 .onSizeChanged { viewfinderSize = it }
-                .pointerInput(hasCameraPermission, settings.gpuPreviewEnabled, activePanel, zoomExpanded) {
+                .pointerInput(hasCameraPermission, settings.gpuPreviewEnabled, isPortrait, activePanel, zoomExpanded) {
                     detectTapGestures(
                         onTap = { pos ->
                             if (activePanel != CameraTopPanel.NONE || zoomExpanded) {
@@ -439,6 +562,9 @@ fun ViewfinderScreen(
                                 val nx = (pos.x / viewfinderSize.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 val ny = (pos.y / viewfinderSize.height.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 cameraController.triggerFocusAt(nx, ny, lockAeAf = false)
+                                if (isPortrait) {
+                                    onSetPortraitFocusPoint(nx, ny)
+                                }
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         },
@@ -464,13 +590,55 @@ fun ViewfinderScreen(
                             onSetEvBias((settings.evBias + deltaEv).coerceIn(-3f, 3f))
                         }
                     }
+                }
+                .pointerInput(activePanel, splitCompareActive, settings.gpuPreviewEnabled, isPortrait) {
+                    // Left-to-right swipe turns on GPU LUT preview & opens the LUT picker
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startPos = down.position
+                        var triggered = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            if (pressed.size > 1) {
+                                // Yield immediately to multi-touch pinch zoom
+                                break
+                            }
+                            val cur = pressed.first()
+                            val dx = cur.position.x - startPos.x
+                            val dy = cur.position.y - startPos.y
+                            if (!triggered &&
+                                !isPortrait &&
+                                activePanel == CameraTopPanel.NONE &&
+                                !splitCompareActive &&
+                                dx > 110f &&
+                                dx > abs(dy) * 1.45f
+                            ) {
+                                triggered = true
+                                cur.consume()
+                                if (!settings.gpuPreviewEnabled) {
+                                    onToggleGpuPreview()
+                                }
+                                activePanel = CameraTopPanel.LUT
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        }
+                    }
                 },
         ) {
             if (hasCameraPermission) {
                 AndroidView(
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(if (settings.gpuPreviewEnabled) 0f else 1f),
+                        .alpha(
+                            when {
+                                // Keep TextureView faintly alive so MediaTek HAL continues pumping frames for getBitmap()
+                                isPortrait -> 0.01f
+                                useRawGpuPreview -> 0f
+                                else -> 1f
+                            },
+                        ),
                     factory = { ctx ->
                         TextureView(ctx).apply {
                             textureViewRef = this
@@ -493,7 +661,19 @@ fun ViewfinderScreen(
                     },
                 )
 
-                if (settings.gpuPreviewEnabled) {
+                if (isPortrait) {
+                    DisposableEffect(Unit) {
+                        onBindLiveRawRenderer(null)
+                        onDispose { bokehRendererRef = null }
+                    }
+                    BokehGlSurfaceView(
+                        params = bokehParams,
+                        onRendererReady = { renderer -> bokehRendererRef = renderer },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("portrait_bokeh_surface"),
+                    )
+                } else if (useRawGpuPreview) {
                     LiveRawGlSurfaceView(
                         params = liveRawParams,
                         activeCubeLut = activeCubeLut,
@@ -548,6 +728,7 @@ fun ViewfinderScreen(
                         ) {
                             Text(
                                 text = when {
+                                    isPortrait -> "PORTRAIT · ${formatAperture(portraitApertureFStop)}"
                                     holdingBypass -> "ORIGINAL REC.709"
                                     settings.gpuPreviewEnabled -> "RAW → REC.709"
                                     else -> "ANDROID"
@@ -556,7 +737,7 @@ fun ViewfinderScreen(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 ),
-                                color = if (settings.gpuPreviewEnabled || holdingBypass) CameraYellow else Color(0xFFD1D1D6),
+                                color = if (isPortrait || settings.gpuPreviewEnabled || holdingBypass) CameraYellow else Color(0xFFD1D1D6),
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
@@ -706,8 +887,11 @@ fun ViewfinderScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    if (settings.captureMode == CaptureMode.PHOTO) onShutterPhoto(false)
-                                    else onShutterBurst(false)
+                                    when (settings.captureMode) {
+                                        CaptureMode.PHOTO -> onShutterPhoto(false)
+                                        CaptureMode.BURST -> onShutterBurst(false)
+                                        CaptureMode.PORTRAIT -> triggerCaptureNow()
+                                    }
                                 },
                                 border = BorderStroke(1.dp, Color(0x55FFFFFF)),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
@@ -716,8 +900,11 @@ fun ViewfinderScreen(
                                 Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (settings.captureMode == CaptureMode.PHOTO) "Test Photo (${settings.photoExportFormat.label})"
-                                    else "Test ${settings.frameCount}F HDR Burst",
+                                    when (settings.captureMode) {
+                                        CaptureMode.PHOTO -> "Test Photo (${settings.photoExportFormat.label})"
+                                        CaptureMode.BURST -> "Test ${settings.frameCount}F HDR Burst"
+                                        CaptureMode.PORTRAIT -> "Test Portrait (${formatAperture(portraitApertureFStop)})"
+                                    },
                                 )
                             }
                         }
@@ -947,7 +1134,18 @@ fun ViewfinderScreen(
             }
         }
 
-        // 3. Pitch-black Bottom Mode Strip (ONLY Burst and Photo) + Shutter Deck
+        // 2b. Persistent Live Portrait Mode Controls (Aperture f/1.4-f/16 & Bokeh Style Picker)
+        if (isPortrait) {
+            PortraitControlsPanel(
+                apertureFStop = portraitApertureFStop,
+                bokehStyle = portraitBokehStyle,
+                engineBadge = portraitEngineProvider,
+                onChangeAperture = onChangePortraitAperture,
+                onSelectBokehStyle = onSelectPortraitBokehStyle,
+            )
+        }
+
+        // 3. Pitch-black Bottom Mode Strip (Burst, Photo, Portrait) + Shutter Deck
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -957,7 +1155,7 @@ fun ViewfinderScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
                 CaptureMode.entries.forEach { mode ->
                     val selected = settings.captureMode == mode
                     Box(
@@ -967,7 +1165,7 @@ fun ViewfinderScreen(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                             ) { onSelectCaptureMode(mode) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
                             .testTag("mode_tab_${mode.name.lowercase()}"),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1038,8 +1236,18 @@ fun ViewfinderScreen(
                             drawArc(CameraYellow, -90f, progressAnim * 360f, false, style = Stroke(outerStroke + 1.dp.toPx(), cap = StrokeCap.Round))
                         }
                     }
-                    if (settings.captureMode == CaptureMode.BURST) {
-                        Text("${settings.frameCount}F", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = CameraYellow)
+                    when (settings.captureMode) {
+                        CaptureMode.BURST -> Text(
+                            "${settings.frameCount}F",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = CameraYellow,
+                        )
+                        CaptureMode.PORTRAIT -> Text(
+                            formatAperture(portraitApertureFStop),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp),
+                            color = CameraYellow,
+                        )
+                        CaptureMode.PHOTO -> Unit
                     }
                 }
 

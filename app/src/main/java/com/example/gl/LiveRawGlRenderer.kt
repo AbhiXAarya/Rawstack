@@ -258,7 +258,11 @@ class LiveRawGlRenderer(
         GLES30.glBindVertexArray(0)
     }
 
+    private var rawUploadBuffer: ByteBuffer? = null
+
     private fun uploadRawPacket(pkt: LiveRawFramePacket) {
+        val needed = pkt.rg8Bytes.size
+        if (needed < 8) return
         rawW = pkt.width.coerceAtLeast(2)
         rawH = pkt.height.coerceAtLeast(2)
         cfaPattern = pkt.cfaPattern
@@ -276,9 +280,14 @@ class LiveRawGlRenderer(
             m[2], m[5], m[8],
         )
 
-        val buf = ByteBuffer.allocateDirect(pkt.rg8Bytes.size).order(ByteOrder.nativeOrder())
-        buf.put(pkt.rg8Bytes)
-        buf.position(0)
+        var buf = rawUploadBuffer
+        if (buf == null || buf.capacity() < needed) {
+            buf = ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+            rawUploadBuffer = buf
+        }
+        buf.clear()
+        buf.put(pkt.rg8Bytes, 0, needed)
+        buf.flip()
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
         GLES30.glTexImage2D(
@@ -448,20 +457,38 @@ float fetchLin(ivec2 p) {
     return clamp((dn - bl) / max(1.0, uWhiteLevel - bl), 0.0, 1.0);
 }
 
+// Edge-directed Malvar-He-Cutler / Hamilton-Adams style Bayer demosaic for crisp GPU preview
 vec3 demosaicLinear(ivec2 p) {
     float c = fetchLin(p);
-    float hAvg = 0.5 * (fetchLin(p + ivec2(-1, 0)) + fetchLin(p + ivec2(1, 0)));
-    float vAvg = 0.5 * (fetchLin(p + ivec2(0, -1)) + fetchLin(p + ivec2(0, 1)));
-    float gAvg = 0.5 * (hAvg + vAvg);
+    float l1 = fetchLin(p + ivec2(-1, 0));
+    float r1 = fetchLin(p + ivec2( 1, 0));
+    float u1 = fetchLin(p + ivec2( 0, -1));
+    float d1 = fetchLin(p + ivec2( 0,  1));
+    float hAvg = 0.5 * (l1 + r1);
+    float vAvg = 0.5 * (u1 + d1);
     float dAvg = 0.25 * (
         fetchLin(p + ivec2(-1, -1)) + fetchLin(p + ivec2(1, -1)) +
         fetchLin(p + ivec2(-1,  1)) + fetchLin(p + ivec2(1,  1))
     );
+
     int ch = cfaIdx(p);
-    if (ch == 0) return vec3(c, gAvg, dAvg);
     if (ch == 1) return vec3(hAvg, c, vAvg);
     if (ch == 2) return vec3(vAvg, c, hAvg);
-    return vec3(dAvg, gAvg, c);
+
+    // At R/B site: use 2nd-order Laplacian gradient to interpolate Green along edges
+    float l2 = fetchLin(p + ivec2(-2, 0));
+    float r2 = fetchLin(p + ivec2( 2, 0));
+    float u2 = fetchLin(p + ivec2( 0, -2));
+    float d2 = fetchLin(p + ivec2( 0,  2));
+    float gradH = abs(l1 - r1) + abs(2.0 * c - l2 - r2);
+    float gradV = abs(u1 - d1) + abs(2.0 * c - u2 - d2);
+    float gH = hAvg + 0.25 * (2.0 * c - l2 - r2);
+    float gV = vAvg + 0.25 * (2.0 * c - u2 - d2);
+    float gEdge = (gradH + 1e-4 < gradV) ? gH : (gradV + 1e-4 < gradH) ? gV : 0.5 * (gH + gV);
+    gEdge = clamp(gEdge, 0.0, 1.0);
+
+    if (ch == 0) return vec3(c, gEdge, dAvg);
+    return vec3(dAvg, gEdge, c);
 }
 
 vec3 highlightSafeWbRec709(vec3 rawRgb) {

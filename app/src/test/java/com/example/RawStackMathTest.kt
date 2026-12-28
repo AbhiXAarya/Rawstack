@@ -376,7 +376,7 @@ class RawStackMathTest {
         val accumDelta = FloatArray(w * h)
         val accumHiSum = FloatArray(w * h)
         val accumHiW = FloatArray(w * h)
-        val minMotion = FloatArray(w * h) { 1f }
+        val minMotionSub = ByteArray((w / 2) * (h / 2)) { 255.toByte() }
         val frameCount = 6
 
         for (f in 1 until frameCount) {
@@ -407,7 +407,7 @@ class RawStackMathTest {
                 accumDelta = accumDelta,
                 accumHighlightSum = accumHiSum,
                 accumHighlightW = accumHiW,
-                minMotionArr = minMotion,
+                minMotionSub = minMotionSub,
             )
         }
 

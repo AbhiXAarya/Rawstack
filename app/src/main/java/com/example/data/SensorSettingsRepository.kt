@@ -75,6 +75,8 @@ class SensorSettingsRepository(private val context: Context) {
         val PRESET_C2 = stringPreferencesKey("preset_c2_raw")
         val LOOK_CONTRAST = floatPreferencesKey("look_contrast")
         val LOOK_SATURATION = floatPreferencesKey("look_saturation")
+        val PORTRAIT_APERTURE = floatPreferencesKey("portrait_aperture_fstop")
+        val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
     }
 
     val settingsFlow: Flow<SensorSettings> = context.sensorSettingsDataStore.data
@@ -162,6 +164,10 @@ class SensorSettingsRepository(private val context: Context) {
                 presetC2Raw = prefs[Keys.PRESET_C2] ?: "",
                 lookContrast = (prefs[Keys.LOOK_CONTRAST] ?: 0f).coerceIn(-1f, 1f),
                 lookSaturation = (prefs[Keys.LOOK_SATURATION] ?: 0f).coerceIn(-1f, 1f),
+                portraitApertureFStop = (prefs[Keys.PORTRAIT_APERTURE] ?: 2.8f).coerceIn(1.4f, 16.0f),
+                portraitBokehStyle = runCatching {
+                    BokehStyle.valueOf(prefs[Keys.PORTRAIT_BOKEH_STYLE] ?: BokehStyle.CIRCLE.name)
+                }.getOrDefault(BokehStyle.CIRCLE),
             )
         }
 
@@ -335,6 +341,14 @@ class SensorSettingsRepository(private val context: Context) {
     suspend fun updateLookStyle(contrast: Float, saturation: Float) = edit { prefs ->
         prefs[Keys.LOOK_CONTRAST] = contrast.coerceIn(-1f, 1f)
         prefs[Keys.LOOK_SATURATION] = saturation.coerceIn(-1f, 1f)
+    }
+
+    suspend fun updatePortraitAperture(fStop: Float) = edit { prefs ->
+        prefs[Keys.PORTRAIT_APERTURE] = fStop.coerceIn(1.4f, 16.0f)
+    }
+
+    suspend fun updatePortraitBokehStyle(style: BokehStyle) = edit { prefs ->
+        prefs[Keys.PORTRAIT_BOKEH_STYLE] = style.name
     }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {

@@ -58,11 +58,15 @@ object Lj92Codec {
         private var bitCount = 0
 
         private fun ensureCap(extra: Int) {
-            val need = size + extra
-            if (need > data.size) {
-                var newCap = data.size shl 1
-                while (newCap < need) newCap = newCap shl 1
-                data = data.copyOf(newCap)
+            val need = size.toLong() + extra.toLong()
+            if (need > data.size.toLong()) {
+                var newCap = data.size.toLong() shl 1
+                while (newCap < need) {
+                    newCap = newCap shl 1
+                }
+                val safeCap = newCap.coerceAtMost((Int.MAX_VALUE - 8).toLong()).toInt()
+                check(safeCap >= need) { "LJ92 output buffer exceeds maximum array size." }
+                data = data.copyOf(safeCap)
             }
         }
 
@@ -141,7 +145,10 @@ object Lj92Codec {
         val maxVal = (1 shl bitDepth) - 1
         val encCode = ENC_CODE
         val encLen = ENC_LEN
-        val bw = BitWriter(width * height + 128)
+        val initCap = ((width.toLong() * height.toLong()) / 2L)
+            .coerceIn(1024L, 24L * 1024L * 1024L)
+            .toInt()
+        val bw = BitWriter(initCap)
 
         // SOI
         bw.writeU16(0xFFD8)

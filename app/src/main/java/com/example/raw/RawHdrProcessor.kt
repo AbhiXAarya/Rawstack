@@ -66,10 +66,7 @@ object RawHdrProcessor {
             else -> 16
         }
 
-        // Apply even-aligned Aspect Ratio SENSOR CROP with ZERO pixel binning (step = 1)!
-        val crop = settings.aspectRatio.computeEvenSensorCrop(baseMetadata.width, baseMetadata.height)
-        val fullW = crop.width
-        val fullH = crop.height
+        // Crop is computed from the selected reference frame's actual dimensions below
 
         val wbGains = if (settings.autoWhiteBalanceEnabled) {
             ColorScience.safeWbGainsFromNeutral(baseMetadata.asShotNeutral)
@@ -82,6 +79,27 @@ object RawHdrProcessor {
             floatArrayOf(1f / wbGains[0], 1.0f, 1f / wbGains[2])
         }
 
+        // Step 1: Select sharpest Reference Frame (lightweight strided Laplacian variance)
+        onProgress(0.10f, "Analyzing ${frames.size} full-res RAW frames…")
+        var refIdx = 0
+        var bestSharp = -1f
+        for (i in frames.indices) {
+            val f = frames[i]
+            val fCrop = settings.aspectRatio.computeEvenSensorCrop(f.width, f.height)
+            val s = estimateFrameSharpness(f, fCrop.left, fCrop.top, fCrop.width, fCrop.height, activeBlack, activeWhite, baseMetadata.cfaPattern)
+            if (s > bestSharp) {
+                bestSharp = s
+                refIdx = i
+            }
+        }
+        val refFrameData = frames[refIdx]
+        val refEv = max(1.0, refFrameData.exposureTimeNs.toDouble() * refFrameData.iso)
+
+        // Apply even-aligned Aspect Ratio SENSOR CROP using actual reference frame size (ZERO pixel binning!)
+        val crop = settings.aspectRatio.computeEvenSensorCrop(refFrameData.width, refFrameData.height)
+        val fullW = crop.width
+        val fullH = crop.height
+
         val metadata = baseMetadata.copy(
             width = fullW,
             height = fullH,
@@ -92,27 +110,24 @@ object RawHdrProcessor {
         )
 
         val totalPx = fullW * fullH
-
-        // Step 1: Select sharpest Reference Frame (lightweight strided Laplacian variance)
-        onProgress(0.10f, "Analyzing ${frames.size} full-res RAW frames…")
-        var refIdx = 0
-        var bestSharp = -1f
-        for (i in frames.indices) {
-            val s = estimateFrameSharpness(frames[i], crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern)
-            if (s > bestSharp) {
-                bestSharp = s
-                refIdx = i
-            }
-        }
-        val refFrameData = frames[refIdx]
-        val refEv = max(1.0, refFrameData.exposureTimeNs.toDouble() * refFrameData.iso)
+        val previewStep = computeEvenPreviewStep(fullW, fullH, maxDim = 1440)
+        val pW = (((fullW / previewStep) / 2) * 2).coerceAtLeast(2)
+        val pH = (((fullH / previewStep) / 2) * 2).coerceAtLeast(2)
 
         // Unpack reference frame at FULL native cropped resolution (zero pixel binning!)
         val refLinear = unpackCropLinear(refFrameData, crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern)
 
-        // Fast path for single-frame Photo mode: keep exact full-res Bayer pixels untouched!
+        // Capture untouched preview reference BEFORE in-place temporal merge
+        val previewRefBayer: FloatArray? = if (frames.size > 1) {
+            if (previewStep == 1) refLinear.copyOf() else downsampleBayerEven(refLinear, fullW, fullH, pW, pH, previewStep)
+        } else {
+            null
+        }
+
         val mergedBayer: FloatArray
-        val motionMaskFull: ByteArray?
+        val minMotionSub: ByteArray?
+        val subW = fullW / 2
+        val subH = fullH / 2
         val staticCount: Int
 
         val activeNoiseModel = metadata.noiseModel ?: SensorNoiseModel.forIsoFallback(refFrameData.iso)
@@ -120,7 +135,7 @@ object RawHdrProcessor {
         if (frames.size == 1) {
             onProgress(0.45f, "Preserving untouched full-res ${fullW}×${fullH} Bayer CFA…")
             mergedBayer = refLinear
-            motionMaskFull = null
+            minMotionSub = null
             staticCount = totalPx
         } else if (fullW >= 16 && fullH >= 16) {
             val temporalStrength = if (settings.temporalDenoiseEnabled) {
@@ -130,20 +145,28 @@ object RawHdrProcessor {
             onProgress(0.20f, "HDR+ pyramid + 2D DCT Wiener (${frames.size}F · $nTag)…")
 
             val refQuadLuma = ProNoiseEngine.buildBayerQuadLuma(refLinear, fullW, fullH)
-            val lumaW = fullW / 2
-            val lumaH = fullH / 2
+            val lumaW = subW
+            val lumaH = subH
+
+            // Only allocate highlight-rescue full-res arrays when frames actually have different exposures!
+            val hasExposureBracket = frames.any { f ->
+                val fEv = max(1.0, f.exposureTimeNs.toDouble() * f.iso)
+                (refEv / fEv) > 1.20
+            }
 
             val accumDelta = FloatArray(totalPx)
-            val accumHighlightSum = FloatArray(totalPx)
-            val accumHighlightW = FloatArray(totalPx)
-            val minMotionArr = FloatArray(totalPx) { 1f }
+            val accumHighlightSum: FloatArray? = if (hasExposureBracket) FloatArray(totalPx) else null
+            val accumHighlightW: FloatArray? = if (hasExposureBracket) FloatArray(totalPx) else null
+            val motionSub = ByteArray(subW * subH) { 255.toByte() }
 
+            var mergedCount = 1
             for (fIdx in frames.indices) {
                 if (fIdx == refIdx) continue
+                val curFrame = frames[fIdx]
+                if (curFrame.width < fullW + crop.left || curFrame.height < fullH + crop.top) continue
                 val prog = 0.24f + 0.44f * (fIdx.toFloat() / frames.size.coerceAtLeast(1))
                 onProgress(prog, "Tiled Wiener merge ${fIdx + 1}/${frames.size}…")
 
-                val curFrame = frames[fIdx]
                 val curEv = max(1.0, curFrame.exposureTimeNs.toDouble() * curFrame.iso)
                 val evScale = (refEv / curEv).toFloat()
                 val curLin = unpackCropLinear(curFrame, crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern)
@@ -171,31 +194,41 @@ object RawHdrProcessor {
                     accumDelta = accumDelta,
                     accumHighlightSum = accumHighlightSum,
                     accumHighlightW = accumHighlightW,
-                    minMotionArr = minMotionArr,
+                    minMotionSub = motionSub,
                 )
+                mergedCount++
             }
 
-            mergedBayer = FloatArray(totalPx)
-            motionMaskFull = ByteArray(totalPx)
-            val invCount = 1f / frames.size.toFloat()
-            var stCount = 0
-            for (i in 0 until totalPx) {
-                var v = refLinear[i] + accumDelta[i] * invCount
-                val hw = accumHighlightW[i]
-                if (hw > 1e-4f) {
-                    val hVal = accumHighlightSum[i] / hw
-                    val blend = ((refLinear[i] - 0.89f) / 0.08f).coerceIn(0f, 1f)
-                    v = v * (1f - blend) + hVal * blend
+            // Merge directly in-place into refLinear to save an entire full-res FloatArray!
+            val invCount = 1f / mergedCount.coerceAtLeast(1).toFloat()
+            if (accumHighlightSum != null && accumHighlightW != null) {
+                for (i in 0 until totalPx) {
+                    val baseV = refLinear[i]
+                    var v = baseV + accumDelta[i] * invCount
+                    val hw = accumHighlightW[i]
+                    if (hw > 1e-4f) {
+                        val hVal = accumHighlightSum[i] / hw
+                        val blend = ((baseV - 0.89f) / 0.08f).coerceIn(0f, 1f)
+                        v = v * (1f - blend) + hVal * blend
+                    }
+                    refLinear[i] = max(0f, v)
                 }
-                mergedBayer[i] = max(0f, v)
-                val m = minMotionArr[i].coerceIn(0f, 1f)
-                motionMaskFull[i] = (m * 255f).roundToInt().toByte()
-                if (m >= 0.45f) stCount++
+            } else {
+                for (i in 0 until totalPx) {
+                    refLinear[i] = max(0f, refLinear[i] + accumDelta[i] * invCount)
+                }
             }
-            staticCount = stCount
+            mergedBayer = refLinear
+            minMotionSub = motionSub
+
+            var stSubCount = 0
+            for (i in motionSub.indices) {
+                if ((motionSub[i].toInt() and 0xFF) >= 115) stSubCount++
+            }
+            staticCount = (stSubCount.toLong() * totalPx / motionSub.size.coerceAtLeast(1)).toInt()
         } else {
             mergedBayer = refLinear
-            motionMaskFull = ByteArray(totalPx) { 255.toByte() }
+            minMotionSub = null
             staticCount = totalPx
         }
 
@@ -215,12 +248,7 @@ object RawHdrProcessor {
         val bayer12Bit = remosaicToBayer(mergedBayer, fullW, fullH, metadata)
 
         // Step 3: Build crisp preview RGB buffer (capped at 1440px only for GL display & JPEG speed)
-        val previewStep = computeEvenPreviewStep(fullW, fullH, maxDim = 1440)
-        val pW = ((fullW / previewStep) / 2) * 2
-        val pH = ((fullH / previewStep) / 2) * 2
-
         val previewMergedBayer = if (previewStep == 1) mergedBayer else downsampleBayerEven(mergedBayer, fullW, fullH, pW, pH, previewStep)
-        val previewRefBayer = if (previewStep == 1) refLinear else downsampleBayerEven(refLinear, fullW, fullH, pW, pH, previewStep)
 
         onProgress(0.84f, "Demosaicing Rec.709 preview & applying Chroma/Luma NR…")
         val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
@@ -233,7 +261,7 @@ object RawHdrProcessor {
             wbGains = wbGains,
         )
         val mergedRgb = demosaicToRec709(previewMergedBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
-        val baseRgb = if (frames.size == 1) {
+        val baseRgb = if (previewRefBayer == null) {
             mergedRgb.copyOf()
         } else {
             demosaicToRec709(previewRefBayer, pW, pH, metadata.cfaPattern, wbGains, camTo709)
@@ -253,11 +281,13 @@ object RawHdrProcessor {
         }
 
         val previewMotionMask = ByteArray(pW * pH) { idx ->
-            if (motionMaskFull == null) 255.toByte()
+            if (minMotionSub == null) 255.toByte()
             else {
                 val py = idx / pW
                 val px = idx % pW
-                motionMaskFull[(py * previewStep).coerceAtMost(fullH - 1) * fullW + (px * previewStep).coerceAtMost(fullW - 1)]
+                val sy = ((py * previewStep) / 2).coerceIn(0, (subH - 1).coerceAtLeast(0))
+                val sx = ((px * previewStep) / 2).coerceIn(0, (subW - 1).coerceAtLeast(0))
+                minMotionSub[sy * subW + sx]
             }
         }
 

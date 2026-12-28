@@ -306,12 +306,13 @@ object ProNoiseEngine {
         temporalStrength: Float,
         deghostThreshold: Float,
         accumDelta: FloatArray,
-        accumHighlightSum: FloatArray,
-        accumHighlightW: FloatArray,
-        minMotionArr: FloatArray,
+        accumHighlightSum: FloatArray?,
+        accumHighlightW: FloatArray?,
+        minMotionSub: ByteArray,
     ) {
         val subW = fullW / 2
         val subH = fullH / 2
+        val subPx = subW * subH
         if (subW < TILE || subH < TILE) return
 
         // Wiener shrinkage factor c scaled by user/auto temporal strength & deghost setting
@@ -319,17 +320,17 @@ object ProNoiseEngine {
         val cFactor = (1.8f + strength * 4.2f) * (0.65f + (deghostThreshold / 0.14f).coerceIn(0.3f, 2.2f))
         // Variance inflation for pairwise frame difference (ref + aligned alternate)
         val frameVarMult = 1.0f + evScale * evScale
+        val rescueHighlights = (evScale > 1.20f && accumHighlightSum != null && accumHighlightW != null)
 
         val ys = buildTileStarts(subH)
         val xs = buildTileStarts(subW)
 
-        // All 4 CFA sub-planes are 100% disjoint in memory -> lock-free 4-core speedup on A78 cluster!
-        ParallelExec.parallelFor(4) { phase ->
+        fun processPhase(phase: Int) {
             val pxOff = phase and 1
             val pyOff = (phase ushr 1) and 1
 
-            val weightNorm = FloatArray(subW * subH)
-            val deltaAcc = FloatArray(subW * subH)
+            val weightNorm = FloatArray(subPx)
+            val deltaAcc = FloatArray(subPx)
             val refPatch = FloatArray(TILE * TILE)
             val curPatch = FloatArray(TILE * TILE)
             val refTmp = FloatArray(TILE * TILE)
@@ -405,26 +406,24 @@ object ProNoiseEngine {
                         }
                     }
 
-                    // Track minimum static weight per tile for de-ghost mask preview (only phase 0 writes)
+                    // Track minimum static weight per quarter-res pixel (only phase 0 writes)
                     if (phase == 0) {
-                        val conf = avgWienerW.coerceIn(0f, 1f)
+                        val confByte = (avgWienerW.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
                         for (r in 0 until TILE) {
-                            val fy = (y0 + r) * 2
+                            val sRow = (y0 + r) * subW
                             for (c in 0 until TILE) {
-                                val fx = (x0 + c) * 2
-                                val idx = fy * fullW + fx
-                                if (conf < minMotionArr[idx]) minMotionArr[idx] = conf
-                                if (idx + 1 < minMotionArr.size && conf < minMotionArr[idx + 1]) minMotionArr[idx + 1] = conf
-                                val idx2 = (fy + 1) * fullW + fx
-                                if (idx2 < minMotionArr.size && conf < minMotionArr[idx2]) minMotionArr[idx2] = conf
-                                if (idx2 + 1 < minMotionArr.size && conf < minMotionArr[idx2 + 1]) minMotionArr[idx2 + 1] = conf
+                                val sIdx = sRow + (x0 + c)
+                                val curConf = minMotionSub[sIdx].toInt() and 0xFF
+                                if (confByte < curConf) {
+                                    minMotionSub[sIdx] = confByte.toByte()
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Write normalized Wiener delta + HDR underexposed highlight rescue into disjoint CFA slots
+            // Write normalized Wiener delta + optional HDR underexposed highlight rescue into disjoint CFA slots
             for (sy in 0 until subH) {
                 val fy = sy * 2 + pyOff
                 val fullRow = fy * fullW
@@ -438,18 +437,35 @@ object ProNoiseEngine {
                         accumDelta[fIdx] += deltaAcc[sIdx] / wn
                     }
 
-                    if (evScale > 1.20f && refBayer[fIdx] >= 0.89f) {
+                    if (rescueHighlights && refBayer[fIdx] >= 0.89f) {
                         val (dxFull, dyFull) = flow.sampleShift(fx, fy)
                         val cx = (fx + dxFull).coerceIn(0, fullW - 1)
                         val cy = (fy + dyFull).coerceIn(0, fullH - 1)
                         val sRaw = curBayer[cy * fullW + cx]
                         if (sRaw < 0.92f) {
                             val hw = (1f - sRaw / 0.95f).coerceIn(0.05f, 1f) * evScale
-                            accumHighlightSum[fIdx] += (sRaw * evScale) * hw
-                            accumHighlightW[fIdx] += hw
+                            accumHighlightSum!![fIdx] += (sRaw * evScale) * hw
+                            accumHighlightW!![fIdx] += hw
                         }
                     }
                 }
+            }
+        }
+
+        // Bound simultaneous scratch FloatArray allocations to stay well inside Android heap limits
+        when {
+            subPx > 3_500_000 -> {
+                // >14MP sensors: 1 scratch pair at a time
+                for (phase in 0 until 4) processPhase(phase)
+            }
+            subPx > 1_200_000 -> {
+                // 5MP-14MP sensors: 2 scratch pairs at a time (2x speedup, half RAM)
+                ParallelExec.parallelFor(2) { i -> processPhase(i) }
+                ParallelExec.parallelFor(2) { i -> processPhase(i + 2) }
+            }
+            else -> {
+                // All 4 disjoint CFA sub-planes in parallel
+                ParallelExec.parallelFor(4) { phase -> processPhase(phase) }
             }
         }
     }

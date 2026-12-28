@@ -21,6 +21,7 @@ import com.example.data.ExportMode
 import com.example.data.ToneMapperMode
 import com.example.ui.AppScreen
 import com.example.ui.MainViewModel
+import com.example.ui.screens.PortraitReviewScreen
 import com.example.ui.screens.PreviewStudioScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VendorInspectorScreen
@@ -58,6 +59,13 @@ class MainActivity : ComponentActivity() {
                 val importedLuts by viewModel.importedLuts.collectAsStateWithLifecycle()
                 val lastThumbnail by viewModel.lastThumbnail.collectAsStateWithLifecycle()
                 val cameraNotice by viewModel.cameraNotice.collectAsStateWithLifecycle()
+                val portraitApertureFStop by viewModel.portraitApertureFStop.collectAsStateWithLifecycle()
+                val portraitBokehStyle by viewModel.portraitBokehStyle.collectAsStateWithLifecycle()
+                val portraitFocusPoint by viewModel.portraitFocusPoint.collectAsStateWithLifecycle()
+                val portraitEngineProvider by viewModel.portraitEngineProvider.collectAsStateWithLifecycle()
+                val portraitCaptureResult by viewModel.portraitCaptureResult.collectAsStateWithLifecycle()
+                val portraitExporting by viewModel.portraitExporting.collectAsStateWithLifecycle()
+                val portraitReviewMessage by viewModel.portraitReviewMessage.collectAsStateWithLifecycle()
                 val volTrigger by volumeShutterTrigger
 
                 var hasCameraPermission by remember {
@@ -146,6 +154,15 @@ class MainActivity : ComponentActivity() {
                         onChangeLookStyle = { c, s -> viewModel.setLookStyle(c, s) },
                         onOpenStudio = { viewModel.navigateTo(AppScreen.STUDIO) },
                         onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
+                        portraitProcessor = viewModel.portraitProcessor,
+                        portraitApertureFStop = portraitApertureFStop,
+                        portraitBokehStyle = portraitBokehStyle,
+                        portraitFocusPoint = portraitFocusPoint,
+                        portraitEngineProvider = portraitEngineProvider,
+                        onChangePortraitAperture = { viewModel.setPortraitAperture(it) },
+                        onSelectPortraitBokehStyle = { viewModel.setPortraitBokehStyle(it) },
+                        onSetPortraitFocusPoint = { nx, ny -> viewModel.setPortraitFocusPoint(nx, ny) },
+                        onShutterPortrait = { bmp -> viewModel.capturePortrait(bmp) },
                     )
 
                     AppScreen.STUDIO -> PreviewStudioScreen(
@@ -162,6 +179,30 @@ class MainActivity : ComponentActivity() {
                         onLoadTestBurst = { viewModel.loadSyntheticTestBurst() },
                         onDismissBanner = { viewModel.clearBanners() },
                     )
+
+                    AppScreen.PORTRAIT_REVIEW -> {
+                        val maps = portraitCaptureResult
+                        if (maps != null) {
+                            PortraitReviewScreen(
+                                captureMaps = maps,
+                                apertureFStop = portraitApertureFStop,
+                                bokehStyle = portraitBokehStyle,
+                                focusPoint = portraitFocusPoint,
+                                isExporting = portraitExporting,
+                                statusMessage = portraitReviewMessage,
+                                onChangeAperture = { viewModel.setPortraitAperture(it) },
+                                onSelectBokehStyle = { viewModel.setPortraitBokehStyle(it) },
+                                onSetFocusPoint = { nx, ny -> viewModel.setPortraitFocusPoint(nx, ny) },
+                                onSaveJpeg = { viewModel.exportPortraitJpeg() },
+                                onDismissStatus = { viewModel.clearPortraitReviewMessage() },
+                                onBack = { viewModel.navigateBack() },
+                            )
+                        } else {
+                            androidx.compose.runtime.LaunchedEffect(Unit) {
+                                viewModel.navigateBack()
+                            }
+                        }
+                    }
 
                     AppScreen.SETTINGS -> SettingsScreen(
                         settings = settings,

@@ -20,6 +20,19 @@ enum class ExportMode(val label: String, val compressionTag: Int) {
 enum class CaptureMode(val label: String) {
     BURST("Burst"),
     PHOTO("Photo"),
+    PORTRAIT("Portrait"),
+}
+
+enum class BokehStyle(val id: Int, val label: String) {
+    CIRCLE(0, "Circle"),
+    BIOTAR(1, "Biotar"),
+    ANAMORPHIC(2, "Anamorphic"),
+    HEXAGON(3, "Hexagon"),
+    ;
+
+    companion object {
+        fun fromId(id: Int): BokehStyle = entries.firstOrNull { it.id == id } ?: CIRCLE
+    }
 }
 
 enum class BurstExportFormat(val label: String) {
@@ -281,6 +294,11 @@ data class SensorSettings(
     val lensShadingCorrectionEnabled: Boolean = true,
     val presetC1Raw: String = "",
     val presetC2Raw: String = "",
+    // Portrait Mode state
+    val portraitApertureFStop: Float = 2.8f,
+    val portraitBokehStyle: BokehStyle = BokehStyle.CIRCLE,
+    val portraitFocusX: Float = 0.5f,
+    val portraitFocusY: Float = 0.45f,
 ) {
     val manualBlackLevels: FloatArray
         get() = floatArrayOf(

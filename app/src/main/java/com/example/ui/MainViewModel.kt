@@ -20,7 +20,10 @@ import com.example.color.ImportedLutEntry
 import com.example.data.AspectRatioOption
 import com.example.data.BurstExportFormat
 import com.example.data.CameraPreset
+import com.example.data.BokehStyle
 import com.example.data.CaptureMode
+import com.example.portrait.PortraitCaptureMaps
+import com.example.portrait.PortraitProcessor
 import com.example.data.ExportMode
 import com.example.data.GridOverlayMode
 import com.example.data.OverrideMode
@@ -47,11 +50,22 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import com.example.gl.BokehFrameData
+import com.example.gl.BokehRenderParams
+import com.example.gl.BokehRenderer
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class AppScreen {
     CAMERA,
     STUDIO,
+    PORTRAIT_REVIEW,
     SETTINGS,
     VENDOR_INSPECTOR,
 }
@@ -76,6 +90,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     val settingsRepo = SensorSettingsRepository(appContext)
     val cameraController = Camera2RawController(appContext)
+    val portraitProcessor = PortraitProcessor(appContext)
 
     val settings: StateFlow<SensorSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, SensorSettings())
@@ -101,6 +116,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _cameraNotice = MutableStateFlow<String?>(null)
     val cameraNotice: StateFlow<String?> = _cameraNotice.asStateFlow()
 
+    // Live Portrait Mode controls state (kept hot in memory for 60 FPS shader updates)
+    private val _portraitApertureFStop = MutableStateFlow(2.8f)
+    val portraitApertureFStop: StateFlow<Float> = _portraitApertureFStop.asStateFlow()
+
+    private val _portraitBokehStyle = MutableStateFlow(BokehStyle.CIRCLE)
+    val portraitBokehStyle: StateFlow<BokehStyle> = _portraitBokehStyle.asStateFlow()
+
+    private val _portraitFocusPoint = MutableStateFlow(0.5f to 0.45f)
+    val portraitFocusPoint: StateFlow<Pair<Float, Float>> = _portraitFocusPoint.asStateFlow()
+
+    private val _portraitCaptureResult = MutableStateFlow<PortraitCaptureMaps?>(null)
+    val portraitCaptureResult: StateFlow<PortraitCaptureMaps?> = _portraitCaptureResult.asStateFlow()
+
+    private val _portraitExporting = MutableStateFlow(false)
+    val portraitExporting: StateFlow<Boolean> = _portraitExporting.asStateFlow()
+
+    private val _portraitReviewMessage = MutableStateFlow<String?>(null)
+    val portraitReviewMessage: StateFlow<String?> = _portraitReviewMessage.asStateFlow()
+
+    val portraitEngineProvider: StateFlow<String> = portraitProcessor.activeProvider
+    val portraitDepthModelReady: StateFlow<Boolean> = portraitProcessor.isDepthModelReady
+
     @Volatile
     private var liveRawRenderer: LiveRawGlRenderer? = null
 
@@ -119,6 +156,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settings.collect { s ->
                 cameraController.updateSettings(s)
+                _portraitApertureFStop.value = s.portraitApertureFStop
+                _portraitBokehStyle.value = s.portraitBokehStyle
+                // Lazy lifecycle: keep ONNX DA3-SMALL + ML Kit loaded ONLY while in Portrait mode
+                if (s.captureMode == CaptureMode.PORTRAIT) {
+                    viewModelScope.launch(Dispatchers.IO) { portraitProcessor.activate() }
+                } else if (portraitProcessor.isActive.value) {
+                    viewModelScope.launch(Dispatchers.IO) { portraitProcessor.deactivate() }
+                }
                 _studioState.update { st ->
                     st.copy(
                         renderParams = st.renderParams.copy(
@@ -142,10 +187,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun navigateBack() {
-        _currentScreen.value = when (_currentScreen.value) {
+        val current = _currentScreen.value
+        if (current == AppScreen.PORTRAIT_REVIEW) {
+            _portraitReviewMessage.value = null
+            _portraitCaptureResult.value = null
+        }
+        _currentScreen.value = when (current) {
             AppScreen.VENDOR_INSPECTOR -> AppScreen.SETTINGS
             AppScreen.SETTINGS -> AppScreen.CAMERA
             AppScreen.STUDIO -> AppScreen.CAMERA
+            AppScreen.PORTRAIT_REVIEW -> AppScreen.CAMERA
             AppScreen.CAMERA -> AppScreen.CAMERA
         }
     }
@@ -195,6 +246,184 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCaptureMode(mode: CaptureMode) = viewModelScope.launch {
         settingsRepo.updateCaptureMode(mode)
+    }
+
+    fun setPortraitAperture(fStop: Float) {
+        val clamped = fStop.coerceIn(1.4f, 16.0f)
+        _portraitApertureFStop.value = clamped
+        viewModelScope.launch {
+            settingsRepo.updatePortraitAperture(clamped)
+        }
+    }
+
+    fun setPortraitBokehStyle(style: BokehStyle) {
+        _portraitBokehStyle.value = style
+        viewModelScope.launch {
+            settingsRepo.updatePortraitBokehStyle(style)
+        }
+    }
+
+    fun setPortraitFocusPoint(nx: Float, ny: Float) {
+        _portraitFocusPoint.value = nx.coerceIn(0f, 1f) to ny.coerceIn(0f, 1f)
+    }
+
+    fun clearPortraitCapture() {
+        _portraitCaptureResult.value = null
+    }
+
+    fun clearPortraitReviewMessage() {
+        _portraitReviewMessage.value = null
+    }
+
+    fun exportPortraitJpeg() {
+        val maps = _portraitCaptureResult.value ?: return
+        if (_portraitExporting.value) return
+        _portraitExporting.value = true
+        _portraitReviewMessage.value = null
+
+        val params = BokehRenderParams(
+            apertureFStop = _portraitApertureFStop.value,
+            focusX = _portraitFocusPoint.value.first,
+            focusY = _portraitFocusPoint.value.second,
+            bokehStyle = _portraitBokehStyle.value,
+            sampleCount = BokehRenderer.CAPTURE_SAMPLE_COUNT,
+            liveMaskOnly = false,
+            mirrorHorizontal = false,
+        )
+
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val frame = BokehFrameData(
+                    imageBitmap = maps.sourceBitmap,
+                    depthData = maps.depthData,
+                    depthWidth = maps.depthWidth,
+                    depthHeight = maps.depthHeight,
+                    maskData = maps.maskData,
+                    maskWidth = maps.maskWidth,
+                    maskHeight = maps.maskHeight,
+                )
+                val rendered = BokehRenderer.renderOffscreen(frame, params)
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val styleTag = params.bokehStyle.name
+                val displayName = "PORTRAIT_${stamp}_${styleTag}.jpg"
+
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(
+                            MediaStore.Images.Media.RELATIVE_PATH,
+                            "${Environment.DIRECTORY_DCIM}/RawStackHDR",
+                        )
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                }
+
+                val resolver = appContext.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: error("Could not create MediaStore entry for portrait JPEG.")
+
+                resolver.openOutputStream(uri)?.use { stream ->
+                    check(rendered.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
+                        "JPEG compression failed."
+                    }
+                    stream.flush()
+                } ?: error("Failed opening MediaStore output stream.")
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+                }
+
+                val thumbScale = (240f / maxOf(rendered.width, rendered.height).toFloat()).coerceAtMost(1f)
+                val thumb = Bitmap.createScaledBitmap(
+                    rendered,
+                    (rendered.width * thumbScale).toInt().coerceAtLeast(1),
+                    (rendered.height * thumbScale).toInt().coerceAtLeast(1),
+                    true,
+                )
+                if (thumb !== rendered) {
+                    rendered.recycle()
+                }
+
+                withContext(Dispatchers.Main) {
+                    _lastThumbnail.value = thumb
+                    _portraitExporting.value = false
+                    _portraitReviewMessage.value = "Saved $displayName"
+                    _cameraNotice.value = "Saved $displayName"
+                }
+            } catch (t: Throwable) {
+                val msg = if (t is OutOfMemoryError) {
+                    "Not enough memory to export portrait JPEG."
+                } else {
+                    "Export failed: ${t.message ?: t.javaClass.simpleName}"
+                }
+                withContext(Dispatchers.Main) {
+                    _portraitExporting.value = false
+                    _portraitReviewMessage.value = msg
+                }
+            }
+        }
+    }
+
+    fun capturePortrait(sourceBitmap: Bitmap?) {
+        if (_studioState.value.isProcessing) return
+        if (sourceBitmap == null || sourceBitmap.isRecycled) {
+            _cameraNotice.value = "Camera preview not ready yet."
+            return
+        }
+        _studioState.update {
+            it.copy(
+                isProcessing = true,
+                processingProgress = 0.25f,
+                processingLabel = "Running DA3-SMALL + ML Kit Portrait…",
+                errorBanner = null,
+                statusBanner = null,
+            )
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val maps = portraitProcessor.processCapture(sourceBitmap, rotationDegrees = 0)
+                val modeNote = if (maps.usedDepthModel) "DA3-SMALL + ML Kit" else "ML Kit fallback"
+                val notice = "Portrait ready · $modeNote (${maps.inferenceTimeMs} ms)"
+                withContext(Dispatchers.Main) {
+                    _portraitCaptureResult.value = maps
+                    _portraitReviewMessage.value = null
+                    _studioState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingProgress = 1f,
+                            processingLabel = "",
+                            statusBanner = notice,
+                        )
+                    }
+                    _cameraNotice.value = notice
+                    _currentScreen.value = AppScreen.PORTRAIT_REVIEW
+                }
+            } catch (t: Throwable) {
+                val msg = if (t is OutOfMemoryError) {
+                    "Not enough memory for Portrait depth capture."
+                } else {
+                    "Portrait failed: ${t.message ?: t.javaClass.simpleName}"
+                }
+                withContext(Dispatchers.Main) {
+                    _studioState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingLabel = "",
+                            errorBanner = msg,
+                        )
+                    }
+                    _cameraNotice.value = msg
+                }
+            }
+        }
+    }
+
+    fun notifyMessage(message: String) {
+        _cameraNotice.value = message
     }
 
     fun setBurstExportFormat(format: BurstExportFormat) = viewModelScope.launch {
@@ -372,128 +601,190 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         viewModelScope.launch(Dispatchers.Default) {
-            val framesResult = when {
-                !useHardware -> Result.success(
-                    RawHdrProcessor.generateSyntheticTestBurst(effectiveSettings),
-                )
-                nrPlan.usesTemporalMerge -> cameraController.captureRawBurst(effectiveSettings)
-                else -> cameraController.captureSingleRawPhoto(effectiveSettings)
-                    .map { (frame, meta) -> listOf(frame) to meta }
-            }
+            try {
+                var activePlan = nrPlan
+                var activeSettings = effectiveSettings
+                var framesResult = when {
+                    !useHardware -> Result.success(
+                        RawHdrProcessor.generateSyntheticTestBurst(effectiveSettings),
+                    )
+                    nrPlan.usesTemporalMerge -> cameraController.captureRawBurst(effectiveSettings)
+                    else -> cameraController.captureSingleRawPhoto(effectiveSettings)
+                        .map { (frame, meta) -> listOf(frame) to meta }
+                }
 
-            framesResult.fold(
-                onSuccess = { (frames, meta) ->
-                    val stacked = RawHdrProcessor.stackBurst(frames, meta, effectiveSettings) { prog, label ->
-                        _studioState.update {
-                            it.copy(
-                                processingProgress = 0.18f + prog * 0.45f,
-                                processingLabel = label,
-                            )
-                        }
+                // Graceful fallback: if a multi-frame ISO burst fails or hits memory pressure on a high-MP sensor,
+                // retry immediately as a single untouched full-res RAW shot instead of crashing.
+                if (framesResult.isFailure && useHardware && nrPlan.usesTemporalMerge) {
+                    activePlan = com.example.raw.SmartPhotoNrPolicy.forIso(100).copy(iso = activeIso)
+                    activeSettings = effectiveSettings.copy(
+                        frameCount = 1,
+                        temporalDenoiseEnabled = false,
+                        temporalDenoiseStrength = 0f,
+                    )
+                    _studioState.update {
+                        it.copy(processingLabel = "Retrying single RAW frame…")
                     }
-                    val thumb = RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
-                    _lastThumbnail.value = thumb
+                    framesResult = cameraController.captureSingleRawPhoto(activeSettings)
+                        .map { (frame, meta) -> listOf(frame) to meta }
+                }
 
-                    val fmt = currentSettings.photoExportFormat
-                    val mode = currentSettings.defaultExportMode
-                    val parts = mutableListOf<String>()
-                    var lj92Stats: Lj92Stats? = null
-                    var savedDng: DngExportResult? = null
-
-                    if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
-                        _studioState.update {
-                            it.copy(processingProgress = 0.70f, processingLabel = "Rendering Rec.709 JPEG…")
-                        }
-                        val jpgRes = JpegExporter.exportToMediaStore(
-                            context = appContext,
-                            stacked = stacked,
-                            settings = effectiveSettings,
-                            activeLut = _studioState.value.activeCubeLut,
-                            quality = 100,
-                        )
-                        jpgRes.fold(
-                            onSuccess = { j ->
-                                val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
-                                parts += "JPEG $mb"
-                            },
-                            onFailure = { err -> parts += "JPEG err: ${err.message}" },
-                        )
-                    }
-
-                    if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
-                        _studioState.update {
-                            it.copy(
-                                processingProgress = 0.82f,
-                                processingLabel = if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
-                                    "Encoding Lossless JPEG (LJ92)…"
-                                } else {
-                                    "Writing Uncompressed DNG…"
-                                },
-                            )
-                        }
-                        val exportResult = DngExporter.exportToMediaStore(
-                            context = appContext,
-                            stacked = stacked,
-                            exportMode = mode,
-                            dcpProfile = _studioState.value.activeDcp,
-                            verifyRoundTrip = false,
-                        )
-                        exportResult.fold(
-                            onSuccess = { exp ->
-                                savedDng = exp
-                                val rawBytes = stacked.bayer12Bit.size * 2L
-                                val ratio = if (rawBytes > 0L) {
-                                    ((1f - exp.fileSizeBytes.toFloat() / rawBytes.toFloat()) * 100f).coerceAtLeast(0f)
-                                } else 0f
-                                lj92Stats = Lj92Stats(
-                                    encodedBytes = exp.fileSizeBytes,
-                                    rawBytes = rawBytes,
-                                    compressionRatioPercent = ratio,
-                                    maxPixelError = 0,
-                                    isBitExact = true,
-                                    encodeTimeMs = stacked.processingTimeMs,
-                                )
-                                val mb = "%.2f MB".format(exp.fileSizeBytes / (1024f * 1024f))
-                                val pct = "%.0f%%".format(ratio)
-                                parts += if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
-                                    "LJ92 DNG $mb (-$pct)"
-                                } else {
-                                    "DNG $mb"
+                framesResult.fold(
+                    onSuccess = { (frames, meta) ->
+                        val stacked = try {
+                            RawHdrProcessor.stackBurst(frames, meta, activeSettings) { prog, label ->
+                                _studioState.update {
+                                    it.copy(
+                                        processingProgress = 0.18f + prog * 0.45f,
+                                        processingLabel = label,
+                                    )
                                 }
-                            },
-                            onFailure = { err -> parts += "DNG err: ${err.message}" },
+                            }
+                        } catch (oom: OutOfMemoryError) {
+                            if (frames.size > 1) {
+                                System.gc()
+                                val single = listOf(frames[frames.size / 2])
+                                RawHdrProcessor.stackBurst(
+                                    single,
+                                    meta,
+                                    activeSettings.copy(frameCount = 1, temporalDenoiseEnabled = false),
+                                ) { prog, label ->
+                                    _studioState.update {
+                                        it.copy(
+                                            processingProgress = 0.18f + prog * 0.45f,
+                                            processingLabel = "Low-RAM fallback · $label",
+                                        )
+                                    }
+                                }
+                            } else {
+                                throw oom
+                            }
+                        }
+
+                        val thumb = runCatching {
+                            RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
+                        }.getOrNull()
+                        if (thumb != null) _lastThumbnail.value = thumb
+
+                        val fmt = currentSettings.photoExportFormat
+                        val mode = currentSettings.defaultExportMode
+                        val parts = mutableListOf<String>()
+                        var lj92Stats: Lj92Stats? = null
+                        var savedDng: DngExportResult? = null
+
+                        if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
+                            _studioState.update {
+                                it.copy(processingProgress = 0.70f, processingLabel = "Rendering Rec.709 JPEG…")
+                            }
+                            val jpgRes = JpegExporter.exportToMediaStore(
+                                context = appContext,
+                                stacked = stacked,
+                                settings = activeSettings,
+                                activeLut = _studioState.value.activeCubeLut,
+                                quality = 100,
+                            )
+                            jpgRes.fold(
+                                onSuccess = { j ->
+                                    val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
+                                    parts += "JPEG $mb"
+                                },
+                                onFailure = { err -> parts += "JPEG err: ${err.message}" },
+                            )
+                        }
+
+                        if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
+                            _studioState.update {
+                                it.copy(
+                                    processingProgress = 0.82f,
+                                    processingLabel = if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                                        "Encoding Lossless JPEG (LJ92)…"
+                                    } else {
+                                        "Writing Uncompressed DNG…"
+                                    },
+                                )
+                            }
+                            val exportResult = DngExporter.exportToMediaStore(
+                                context = appContext,
+                                stacked = stacked,
+                                exportMode = mode,
+                                dcpProfile = _studioState.value.activeDcp,
+                                verifyRoundTrip = false,
+                            )
+                            exportResult.fold(
+                                onSuccess = { exp ->
+                                    savedDng = exp
+                                    val rawBytes = stacked.bayer12Bit.size * 2L
+                                    val ratio = if (rawBytes > 0L) {
+                                        ((1f - exp.fileSizeBytes.toFloat() / rawBytes.toFloat()) * 100f).coerceAtLeast(0f)
+                                    } else 0f
+                                    lj92Stats = Lj92Stats(
+                                        encodedBytes = exp.fileSizeBytes,
+                                        rawBytes = rawBytes,
+                                        compressionRatioPercent = ratio,
+                                        maxPixelError = 0,
+                                        isBitExact = true,
+                                        encodeTimeMs = stacked.processingTimeMs,
+                                    )
+                                    val mb = "%.2f MB".format(exp.fileSizeBytes / (1024f * 1024f))
+                                    val pct = "%.0f%%".format(ratio)
+                                    parts += if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                                        "LJ92 DNG $mb (-$pct)"
+                                    } else {
+                                        "DNG $mb"
+                                    }
+                                },
+                                onFailure = { err -> parts += "DNG err: ${err.message}" },
+                            )
+                        }
+
+                        val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
+                        val notice = "Saved $dims · ${activePlan.summaryLabel()} · ${parts.joinToString(" + ")}"
+                        withContext(Dispatchers.Main) {
+                            _studioState.update {
+                                it.copy(
+                                    isProcessing = false,
+                                    processingProgress = 1f,
+                                    processingLabel = "",
+                                    stackedResult = stacked,
+                                    lj92Stats = lj92Stats ?: it.lj92Stats,
+                                    lastExport = savedDng,
+                                    statusBanner = notice,
+                                )
+                            }
+                            _cameraNotice.value = notice
+                        }
+                    },
+                    onFailure = { err ->
+                        withContext(Dispatchers.Main) {
+                            val msg = err.message ?: "Photo capture failed."
+                            _studioState.update {
+                                it.copy(
+                                    isProcessing = false,
+                                    processingLabel = "",
+                                    errorBanner = msg,
+                                )
+                            }
+                            _cameraNotice.value = msg
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                val msg = if (t is OutOfMemoryError) {
+                    "Not enough memory for full-res photo. Try lower ISO or close background apps."
+                } else {
+                    "Photo failed: ${t.message ?: t.javaClass.simpleName}"
+                }
+                withContext(Dispatchers.Main) {
+                    _studioState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingLabel = "",
+                            errorBanner = msg,
                         )
                     }
-
-                    val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
-                    val notice = "Saved $dims · ${nrPlan.summaryLabel()} · ${parts.joinToString(" + ")}"
-                    withContext(Dispatchers.Main) {
-                        _studioState.update {
-                            it.copy(
-                                isProcessing = false,
-                                processingProgress = 1f,
-                                processingLabel = "",
-                                stackedResult = stacked,
-                                lj92Stats = lj92Stats ?: it.lj92Stats,
-                                lastExport = savedDng,
-                                statusBanner = notice,
-                            )
-                        }
-                        _cameraNotice.value = notice
-                    }
-                },
-                onFailure = { err ->
-                    withContext(Dispatchers.Main) {
-                        _studioState.update {
-                            it.copy(
-                                isProcessing = false,
-                                errorBanner = err.message ?: "Photo capture failed.",
-                            )
-                        }
-                        _cameraNotice.value = err.message ?: "Photo capture failed."
-                    }
-                },
-            )
+                    _cameraNotice.value = msg
+                }
+            }
         }
     }
 
@@ -511,31 +802,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch(Dispatchers.Default) {
-            val captureResult = if (useHardware) {
-                cameraController.captureRawBurst(currentSettings)
-            } else {
-                Result.success(RawHdrProcessor.generateSyntheticTestBurst(currentSettings))
-            }
-            captureResult.fold(
-                onSuccess = { (frames, metadata) ->
-                    runStackingPipeline(
-                        frames = frames,
-                        metadata = metadata,
-                        currentSettings = currentSettings,
-                        autoExportBurst = true,
-                        openStudioWhenDone = false,
-                    )
-                },
-                onFailure = { err ->
-                    withContext(Dispatchers.Main) {
-                        val msg = err.message ?: "RAW burst capture failed."
-                        _studioState.update {
-                            it.copy(isProcessing = false, errorBanner = msg)
+            try {
+                val captureResult = if (useHardware) {
+                    cameraController.captureRawBurst(currentSettings)
+                } else {
+                    Result.success(RawHdrProcessor.generateSyntheticTestBurst(currentSettings))
+                }
+                captureResult.fold(
+                    onSuccess = { (frames, metadata) ->
+                        runStackingPipeline(
+                            frames = frames,
+                            metadata = metadata,
+                            currentSettings = currentSettings,
+                            autoExportBurst = true,
+                            openStudioWhenDone = false,
+                        )
+                    },
+                    onFailure = { err ->
+                        withContext(Dispatchers.Main) {
+                            val msg = err.message ?: "RAW burst capture failed."
+                            _studioState.update {
+                                it.copy(isProcessing = false, processingLabel = "", errorBanner = msg)
+                            }
+                            _cameraNotice.value = msg
                         }
-                        _cameraNotice.value = msg
+                    },
+                )
+            } catch (t: Throwable) {
+                val msg = if (t is OutOfMemoryError) {
+                    "Not enough memory for ${currentSettings.frameCount}-frame burst. Try fewer frames."
+                } else {
+                    "Burst failed: ${t.message ?: t.javaClass.simpleName}"
+                }
+                withContext(Dispatchers.Main) {
+                    _studioState.update {
+                        it.copy(isProcessing = false, processingLabel = "", errorBanner = msg)
                     }
-                },
-            )
+                    _cameraNotice.value = msg
+                }
+            }
         }
     }
 
@@ -553,14 +858,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         viewModelScope.launch(Dispatchers.Default) {
-            val (frames, metadata) = RawHdrProcessor.generateSyntheticTestBurst(currentSettings)
-            runStackingPipeline(
-                frames = frames,
-                metadata = metadata,
-                currentSettings = currentSettings,
-                autoExportBurst = false,
-                openStudioWhenDone = true,
-            )
+            try {
+                val (frames, metadata) = RawHdrProcessor.generateSyntheticTestBurst(currentSettings)
+                runStackingPipeline(
+                    frames = frames,
+                    metadata = metadata,
+                    currentSettings = currentSettings,
+                    autoExportBurst = false,
+                    openStudioWhenDone = true,
+                )
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    _studioState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingLabel = "",
+                            errorBanner = "Test burst failed: ${t.message ?: t.javaClass.simpleName}",
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -571,106 +888,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoExportBurst: Boolean,
         openStudioWhenDone: Boolean,
     ) {
-        val stacked = RawHdrProcessor.stackBurst(frames, metadata, currentSettings) { prog, label ->
-            _studioState.update {
-                it.copy(processingProgress = prog, processingLabel = label)
-            }
-        }
-        val lj92Stats: Lj92Stats? = if (!autoExportBurst) {
-            _studioState.update {
-                it.copy(processingProgress = 0.84f, processingLabel = "Verifying full-res LJ92 lossless integrity…")
-            }
-            Lj92Codec.verifyBitExact(
-                bayerPixels = stacked.bayer12Bit,
-                width = stacked.bayerWidth,
-                height = stacked.bayerHeight,
-                bitDepth = stacked.metadata.bitDepth,
-            )
-        } else {
-            null
-        }
-        val thumb = RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
-        _lastThumbnail.value = thumb
-
-        var exportedDng: DngExportResult? = null
-        var notice: String? = null
-
-        if (autoExportBurst) {
-            val parts = mutableListOf<String>()
-            val fmt = currentSettings.burstExportFormat
-            if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
+        try {
+            val stacked = RawHdrProcessor.stackBurst(frames, metadata, currentSettings) { prog, label ->
                 _studioState.update {
-                    it.copy(processingProgress = 0.90f, processingLabel = "Exporting HDR JPEG…")
+                    it.copy(processingProgress = prog, processingLabel = label)
                 }
-                val jpgRes = JpegExporter.exportToMediaStore(
-                    context = appContext,
-                    stacked = stacked,
-                    settings = currentSettings,
-                    activeLut = _studioState.value.activeCubeLut,
-                    quality = 100,
-                )
-                jpgRes.fold(
-                    onSuccess = { j ->
-                        val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
-                        parts += "JPEG $mb"
-                    },
-                    onFailure = { err ->
-                        parts += "JPEG err: ${err.message}"
-                    },
-                )
             }
-            if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
-                val dngMode = currentSettings.defaultExportMode
+            val lj92Stats: Lj92Stats? = if (!autoExportBurst) {
                 _studioState.update {
-                    it.copy(
-                        processingProgress = 0.95f,
-                        processingLabel = if (dngMode == ExportMode.LOSSLESS_LJ92_12BIT) {
-                            "Exporting Lossless LJ92 DNG…"
-                        } else {
-                            "Exporting Uncompressed DNG…"
+                    it.copy(processingProgress = 0.84f, processingLabel = "Verifying full-res LJ92 lossless integrity…")
+                }
+                Lj92Codec.verifyBitExact(
+                    bayerPixels = stacked.bayer12Bit,
+                    width = stacked.bayerWidth,
+                    height = stacked.bayerHeight,
+                    bitDepth = stacked.metadata.bitDepth,
+                )
+            } else {
+                null
+            }
+            val thumb = runCatching {
+                RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
+            }.getOrNull()
+            if (thumb != null) _lastThumbnail.value = thumb
+
+            var exportedDng: DngExportResult? = null
+            var notice: String? = null
+
+            if (autoExportBurst) {
+                val parts = mutableListOf<String>()
+                val fmt = currentSettings.burstExportFormat
+                if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
+                    _studioState.update {
+                        it.copy(processingProgress = 0.90f, processingLabel = "Exporting HDR JPEG…")
+                    }
+                    val jpgRes = JpegExporter.exportToMediaStore(
+                        context = appContext,
+                        stacked = stacked,
+                        settings = currentSettings,
+                        activeLut = _studioState.value.activeCubeLut,
+                        quality = 100,
+                    )
+                    jpgRes.fold(
+                        onSuccess = { j ->
+                            val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
+                            parts += "JPEG $mb"
+                        },
+                        onFailure = { err ->
+                            parts += "JPEG err: ${err.message}"
                         },
                     )
                 }
-                val dngRes = DngExporter.exportToMediaStore(
-                    context = appContext,
-                    stacked = stacked,
-                    exportMode = dngMode,
-                    dcpProfile = _studioState.value.activeDcp,
-                    verifyRoundTrip = false,
-                )
-                dngRes.fold(
-                    onSuccess = { d ->
-                        exportedDng = d
-                        val mb = "%.2f MB".format(d.fileSizeBytes / (1024f * 1024f))
-                        val label = if (d.compressionTag == 7) "LJ92 DNG" else "DNG"
-                        parts += "$label $mb"
-                    },
-                    onFailure = { err ->
-                        parts += "DNG err: ${err.message}"
-                    },
-                )
+                if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
+                    val dngMode = currentSettings.defaultExportMode
+                    _studioState.update {
+                        it.copy(
+                            processingProgress = 0.95f,
+                            processingLabel = if (dngMode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                                "Exporting Lossless LJ92 DNG…"
+                            } else {
+                                "Exporting Uncompressed DNG…"
+                            },
+                        )
+                    }
+                    val dngRes = DngExporter.exportToMediaStore(
+                        context = appContext,
+                        stacked = stacked,
+                        exportMode = dngMode,
+                        dcpProfile = _studioState.value.activeDcp,
+                        verifyRoundTrip = false,
+                    )
+                    dngRes.fold(
+                        onSuccess = { d ->
+                            exportedDng = d
+                            val mb = "%.2f MB".format(d.fileSizeBytes / (1024f * 1024f))
+                            val label = if (d.compressionTag == 7) "LJ92 DNG" else "DNG"
+                            parts += "$label $mb"
+                        },
+                        onFailure = { err ->
+                            parts += "DNG err: ${err.message}"
+                        },
+                    )
+                }
+                val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
+                notice = "HDR ${stacked.frameCount}F · $dims · ${parts.joinToString(" + ")}"
             }
-            val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
-            notice = "HDR ${stacked.frameCount}F · $dims · ${parts.joinToString(" + ")}"
-        }
 
-        withContext(Dispatchers.Main) {
-            _studioState.update {
-                it.copy(
-                    isProcessing = false,
-                    processingProgress = 1f,
-                    processingLabel = "",
-                    stackedResult = stacked,
-                    lj92Stats = lj92Stats,
-                    lastExport = exportedDng,
-                    statusBanner = notice ?: it.statusBanner,
-                )
+            withContext(Dispatchers.Main) {
+                _studioState.update {
+                    it.copy(
+                        isProcessing = false,
+                        processingProgress = 1f,
+                        processingLabel = "",
+                        stackedResult = stacked,
+                        lj92Stats = lj92Stats,
+                        lastExport = exportedDng,
+                        statusBanner = notice ?: it.statusBanner,
+                    )
+                }
+                if (notice != null) {
+                    _cameraNotice.value = notice
+                }
+                if (openStudioWhenDone) {
+                    _currentScreen.value = AppScreen.STUDIO
+                }
             }
-            if (notice != null) {
-                _cameraNotice.value = notice
+        } catch (t: Throwable) {
+            val msg = if (t is OutOfMemoryError) {
+                "Not enough memory while stacking. Try fewer frames."
+            } else {
+                "Stacking failed: ${t.message ?: t.javaClass.simpleName}"
             }
-            if (openStudioWhenDone) {
-                _currentScreen.value = AppScreen.STUDIO
+            withContext(Dispatchers.Main) {
+                _studioState.update {
+                    it.copy(
+                        isProcessing = false,
+                        processingLabel = "",
+                        errorBanner = msg,
+                    )
+                }
+                _cameraNotice.value = msg
             }
         }
     }
@@ -854,6 +1191,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        portraitProcessor.release()
         cameraController.release()
         super.onCleared()
     }

@@ -839,7 +839,7 @@ class Camera2RawController(private val context: Context) {
                     if (isCapturing || !liveRawPreviewEnabled) return@setOnImageAvailableListener
                     val cb = liveRawCallback ?: return@setOnImageAvailableListener
                     val now = System.currentTimeMillis()
-                    if (now - lastLiveRawPushMs < 65L) return@setOnImageAvailableListener
+                    if (now - lastLiveRawPushMs < 45L) return@setOnImageAvailableListener
                     lastLiveRawPushMs = now
 
                     val planes = img.planes
@@ -852,50 +852,103 @@ class Camera2RawController(private val context: Context) {
                     val rowStride = plane.rowStride
                     val isRaw12 = (img.format == ImageFormat.RAW12)
                     var step = 1
-                    while ((srcW / step) > 640 || (srcH / step) > 480) step *= 2
+                    while ((srcW / step) > 1280 || (srcH / step) > 960) step *= 2
                     val outW = ((srcW / step) / 2) * 2
                     val outH = ((srcH / step) / 2) * 2
                     if (outW < 2 || outH < 2) return@setOnImageAvailableListener
-                    val packed = ByteArray(outW * outH * 2)
+                    val neededBytes = outW * outH * 2
+                    val packed = acquireLiveRawBuffer(neededBytes)
 
                     val bufLimit = buf.limit()
                     val basePos = buf.position()
 
-                    for (dy in 0 until outH step 2) {
-                        val sy0 = dy * step
-                        val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
-                        for (dx in 0 until outW step 2) {
-                            val sx0 = dx * step
-                            val sx1 = (sx0 + 1).coerceAtMost(srcW - 1)
-                            val coords = arrayOf(
-                                sx0 to sy0, sx1 to sy0,
-                                sx0 to sy1, sx1 to sy1,
-                            )
-                            val dstCoords = arrayOf(
-                                dx to dy, (dx + 1) to dy,
-                                dx to (dy + 1), (dx + 1) to (dy + 1),
-                            )
-                            for (k in 0 until 4) {
-                                val (sx, sy) = coords[k]
-                                val dn = if (isRaw12) {
-                                    val bi = basePos + sy * rowStride + (sx / 2) * 3
-                                    if (bi >= 0 && bi + 2 < bufLimit) {
-                                        val b0 = buf.get(bi).toInt() and 0xFF
-                                        val b1 = buf.get(bi + 1).toInt() and 0xFF
-                                        val b2 = buf.get(bi + 2).toInt() and 0xFF
-                                        if ((sx and 1) == 0) (b0 shl 4) or (b2 and 0x0F)
-                                        else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
-                                    } else 0
-                                } else {
-                                    val bi = basePos + sy * rowStride + sx * 2
-                                    if (bi >= 0 && bi + 1 < bufLimit) {
-                                        (buf.get(bi).toInt() and 0xFF) or ((buf.get(bi + 1).toInt() and 0xFF) shl 8)
-                                    } else 0
+                    if (isRaw12) {
+                        for (dy in 0 until outH step 2) {
+                            val sy0 = dy * step
+                            val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
+                            val sRow0 = basePos + sy0 * rowStride
+                            val sRow1 = basePos + sy1 * rowStride
+                            val dRow0 = dy * outW * 2
+                            val dRow1 = (dy + 1) * outW * 2
+                            for (dx in 0 until outW step 2) {
+                                val sx0 = dx * step
+                                val sx1 = (sx0 + 1).coerceAtMost(srcW - 1)
+                                val dOff = dx * 2
+
+                                val bi00 = sRow0 + (sx0 shr 1) * 3
+                                val dn00 = if (bi00 >= 0 && bi00 + 2 < bufLimit) {
+                                    val b0 = buf.get(bi00).toInt() and 0xFF
+                                    val b1 = buf.get(bi00 + 1).toInt() and 0xFF
+                                    val b2 = buf.get(bi00 + 2).toInt() and 0xFF
+                                    if ((sx0 and 1) == 0) (b0 shl 4) or (b2 and 0x0F) else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                                } else 0
+                                packed[dRow0 + dOff] = (dn00 and 0xFF).toByte()
+                                packed[dRow0 + dOff + 1] = ((dn00 ushr 8) and 0xFF).toByte()
+
+                                val bi10 = sRow0 + (sx1 shr 1) * 3
+                                val dn10 = if (bi10 >= 0 && bi10 + 2 < bufLimit) {
+                                    val b0 = buf.get(bi10).toInt() and 0xFF
+                                    val b1 = buf.get(bi10 + 1).toInt() and 0xFF
+                                    val b2 = buf.get(bi10 + 2).toInt() and 0xFF
+                                    if ((sx1 and 1) == 0) (b0 shl 4) or (b2 and 0x0F) else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                                } else 0
+                                packed[dRow0 + dOff + 2] = (dn10 and 0xFF).toByte()
+                                packed[dRow0 + dOff + 3] = ((dn10 ushr 8) and 0xFF).toByte()
+
+                                val bi01 = sRow1 + (sx0 shr 1) * 3
+                                val dn01 = if (bi01 >= 0 && bi01 + 2 < bufLimit) {
+                                    val b0 = buf.get(bi01).toInt() and 0xFF
+                                    val b1 = buf.get(bi01 + 1).toInt() and 0xFF
+                                    val b2 = buf.get(bi01 + 2).toInt() and 0xFF
+                                    if ((sx0 and 1) == 0) (b0 shl 4) or (b2 and 0x0F) else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                                } else 0
+                                packed[dRow1 + dOff] = (dn01 and 0xFF).toByte()
+                                packed[dRow1 + dOff + 1] = ((dn01 ushr 8) and 0xFF).toByte()
+
+                                val bi11 = sRow1 + (sx1 shr 1) * 3
+                                val dn11 = if (bi11 >= 0 && bi11 + 2 < bufLimit) {
+                                    val b0 = buf.get(bi11).toInt() and 0xFF
+                                    val b1 = buf.get(bi11 + 1).toInt() and 0xFF
+                                    val b2 = buf.get(bi11 + 2).toInt() and 0xFF
+                                    if ((sx1 and 1) == 0) (b0 shl 4) or (b2 and 0x0F) else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                                } else 0
+                                packed[dRow1 + dOff + 2] = (dn11 and 0xFF).toByte()
+                                packed[dRow1 + dOff + 3] = ((dn11 ushr 8) and 0xFF).toByte()
+                            }
+                        }
+                    } else {
+                        for (dy in 0 until outH step 2) {
+                            val sy0 = dy * step
+                            val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
+                            val sRow0 = basePos + sy0 * rowStride
+                            val sRow1 = basePos + sy1 * rowStride
+                            val dRow0 = dy * outW * 2
+                            val dRow1 = (dy + 1) * outW * 2
+                            for (dx in 0 until outW step 2) {
+                                val sx0 = dx * step
+                                val sx1 = (sx0 + 1).coerceAtMost(srcW - 1)
+                                val dOff = dx * 2
+
+                                val bi00 = sRow0 + (sx0 shl 1)
+                                if (bi00 >= 0 && bi00 + 1 < bufLimit) {
+                                    packed[dRow0 + dOff] = buf.get(bi00)
+                                    packed[dRow0 + dOff + 1] = buf.get(bi00 + 1)
                                 }
-                                val (ox, oy) = dstCoords[k]
-                                val o = (oy * outW + ox) * 2
-                                packed[o] = (dn and 0xFF).toByte()
-                                packed[o + 1] = ((dn ushr 8) and 0xFF).toByte()
+                                val bi10 = sRow0 + (sx1 shl 1)
+                                if (bi10 >= 0 && bi10 + 1 < bufLimit) {
+                                    packed[dRow0 + dOff + 2] = buf.get(bi10)
+                                    packed[dRow0 + dOff + 3] = buf.get(bi10 + 1)
+                                }
+                                val bi01 = sRow1 + (sx0 shl 1)
+                                if (bi01 >= 0 && bi01 + 1 < bufLimit) {
+                                    packed[dRow1 + dOff] = buf.get(bi01)
+                                    packed[dRow1 + dOff + 1] = buf.get(bi01 + 1)
+                                }
+                                val bi11 = sRow1 + (sx1 shl 1)
+                                if (bi11 >= 0 && bi11 + 1 < bufLimit) {
+                                    packed[dRow1 + dOff + 2] = buf.get(bi11)
+                                    packed[dRow1 + dOff + 3] = buf.get(bi11 + 1)
+                                }
                             }
                         }
                     }
@@ -948,6 +1001,17 @@ class Camera2RawController(private val context: Context) {
                 }
             }, handler)
         }
+    }
+
+    private val liveRawRing = arrayOfNulls<ByteArray>(3)
+    private var liveRawRingIdx = 0
+
+    private fun acquireLiveRawBuffer(size: Int): ByteArray {
+        val slot = liveRawRingIdx
+        liveRawRingIdx = (liveRawRingIdx + 1) % liveRawRing.size
+        val existing = liveRawRing[slot]
+        if (existing != null && existing.size == size) return existing
+        return ByteArray(size).also { liveRawRing[slot] = it }
     }
 
     fun setZoomRatio(ratio: Float) {
@@ -1063,6 +1127,14 @@ class Camera2RawController(private val context: Context) {
             burstTargetCount = 1,
         )
 
+        // Drain stale queued live-preview frames before arming single-shot capture listener
+        runCatching {
+            while (true) {
+                val stale = reader.acquireLatestImage() ?: break
+                stale.close()
+            }
+        }
+
         val listenerOk = runCatching {
             reader.setOnImageAvailableListener({ r ->
                 val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
@@ -1087,6 +1159,9 @@ class Camera2RawController(private val context: Context) {
                     frameDeferred.complete(frame)
                 } catch (t: Throwable) {
                     Log.w(tag, "RAW photo read failed: ${t.message}")
+                    if (!frameDeferred.isCompleted) {
+                        frameDeferred.completeExceptionally(t)
+                    }
                 } finally {
                     runCatching { img.close() }
                 }
@@ -1223,6 +1298,14 @@ class Camera2RawController(private val context: Context) {
             burstTargetCount = n,
         )
 
+        // Drain stale queued live-preview frames before arming burst listener
+        runCatching {
+            while (true) {
+                val stale = reader.acquireLatestImage() ?: break
+                stale.close()
+            }
+        }
+
         val listenerOk = runCatching {
             reader.setOnImageAvailableListener({ r ->
                 val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
@@ -1251,6 +1334,9 @@ class Camera2RawController(private val context: Context) {
                     }
                 } catch (t: Throwable) {
                     Log.w(tag, "RAW burst frame read failed: ${t.message}")
+                    if (t is OutOfMemoryError) {
+                        deferred.complete(Unit)
+                    }
                 } finally {
                     runCatching { img.close() }
                 }
@@ -1288,7 +1374,8 @@ class Camera2RawController(private val context: Context) {
 
             check(capturedFrames.isNotEmpty()) { "Timed out waiting for RAW burst frames." }
             val refResult = results.getOrNull(results.size / 2) ?: results.firstOrNull()
-            val meta = extractMetadata(chars, refResult, currentRawSize.width, currentRawSize.height, settings)
+            val refFrame = capturedFrames.getOrNull(capturedFrames.size / 2) ?: capturedFrames.first()
+            val meta = extractMetadata(chars, refResult, refFrame.width, refFrame.height, settings)
             capturedFrames.toList() to meta
         }.onFailure {
             isCapturing = false
