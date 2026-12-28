@@ -69,6 +69,7 @@ data class RawBurstMetadata(
     val isSyntheticTestFrame: Boolean = false,
     val lensShading: LensShadingData? = null,
     val noiseModel: SensorNoiseModel? = null,
+    val postRawSensitivityBoost: Int = 100,
 ) {
     val cfaName: String
         get() = when (cfaPattern) {

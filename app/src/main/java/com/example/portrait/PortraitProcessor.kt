@@ -1,9 +1,11 @@
 package com.example.portrait
 
+import ai.onnxruntime.providers.NNAPIFlags
 import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import java.util.EnumSet
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -128,6 +130,7 @@ class PortraitProcessor(context: Context) {
     private val modelPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val modelMatrix = Matrix()
     private val pooledPixels504 = IntArray(MODEL_INPUT_SIZE * MODEL_INPUT_SIZE)
+    private val pooledInputArray = FloatArray(3 * MODEL_INPUT_SIZE * MODEL_INPUT_SIZE)
     private val pooledInputBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(3 * MODEL_INPUT_SIZE * MODEL_INPUT_SIZE * 4)
         .order(ByteOrder.nativeOrder())
@@ -248,19 +251,23 @@ class PortraitProcessor(context: Context) {
         val nnapiResult = runCatching {
             val opts = OrtSession.SessionOptions().apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(4)
-                addNnapi()
+                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                setInterOpNumThreads(1)
+                setIntraOpNumThreads(2)
+                addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
             }
             val session = env.createSession(modelFile.absolutePath, opts)
-            session to "NNAPI (APU/NPU)"
+            session to "NNAPI FP16 (APU/NPU)"
         }
 
         val (session, providerLabel) = nnapiResult.getOrElse { nnapiErr ->
             Log.w(tag, "NNAPI unavailable (${nnapiErr.message}); falling back to XNNPACK 4T CPU.")
-            // Attempt 2: XNNPACK with 4 intra-op threads
+            // Attempt 2: XNNPACK tuned for Dimensity 7200 (2×A715 + 2×A510 balanced workers)
             runCatching {
                 val opts = OrtSession.SessionOptions().apply {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                    setInterOpNumThreads(1)
                     setIntraOpNumThreads(4)
                     runCatching { addXnnpack(emptyMap()) }
                 }
@@ -438,37 +445,36 @@ class PortraitProcessor(context: Context) {
                 rawDepthH = rawMaskH
             }
 
-            // Refine coarse ML Kit mask & DA3-SMALL depth against true 3-channel RGB color edges
-            // so foliage/background fragments snap cleanly off clothing and hair boundaries.
-            val (refinedMask, refinedDepth) = coroutineScope {
-                val mDef = async(Dispatchers.Default) {
-                    val trimmed = EdgeRefiner.trimIsolatedMaskFringe(rawMaskData, rawMaskW, rawMaskH)
-                    EdgeRefiner.refineWithRgbJointBilateral(
-                        map = trimmed,
-                        mapW = rawMaskW,
-                        mapH = rawMaskH,
-                        guideBitmap = sourceBitmap,
-                        maxGuideEdge = 640,
-                        radius = 4,
-                        sigmaColor = 0.075f,
-                        sigmaSpace = 3.2f,
-                        isMask = true,
-                    )
-                }
-                val dDef = async(Dispatchers.Default) {
-                    EdgeRefiner.refineWithRgbJointBilateral(
-                        map = rawDepthData,
-                        mapW = rawDepthW,
-                        mapH = rawDepthH,
-                        guideBitmap = sourceBitmap,
-                        maxGuideEdge = 512,
-                        radius = 4,
-                        sigmaColor = 0.090f,
-                        sigmaSpace = 3.4f,
-                        isMask = false,
-                    )
-                }
-                mDef.await() to dDef.await()
+            // Build ONE shared 512px RGB guide for both mask and depth passes (no duplicate 12 MP downscale/unpack)
+            val trimmed = EdgeRefiner.trimIsolatedMaskFringe(rawMaskData, rawMaskW, rawMaskH)
+            val sharedGuide = EdgeRefiner.buildGuide(sourceBitmap, maxGuideEdge = 512)
+            val refinedMask = if (sharedGuide != null) {
+                EdgeRefiner.refineWithGuide(
+                    map = trimmed,
+                    mapW = rawMaskW,
+                    mapH = rawMaskH,
+                    guide = sharedGuide,
+                    radius = 4,
+                    sigmaColor = 0.075f,
+                    sigmaSpace = 3.2f,
+                    isMask = true,
+                )
+            } else {
+                Triple(trimmed, rawMaskW, rawMaskH)
+            }
+            val refinedDepth = if (sharedGuide != null) {
+                EdgeRefiner.refineWithGuide(
+                    map = rawDepthData,
+                    mapW = rawDepthW,
+                    mapH = rawDepthH,
+                    guide = sharedGuide,
+                    radius = 4,
+                    sigmaColor = 0.090f,
+                    sigmaSpace = 3.4f,
+                    isMask = false,
+                )
+            } else {
+                Triple(rawDepthData, rawDepthW, rawDepthH)
             }
 
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
@@ -529,8 +535,7 @@ class PortraitProcessor(context: Context) {
         val planeSize = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
         dst.getPixels(pooledPixels504, 0, MODEL_INPUT_SIZE, 0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
 
-        // Pack planar CHW RGB with ImageNet normalization directly into pooled FloatBuffer
-        pooledInputBuffer.clear()
+        // Single-pass planar CHW ImageNet normalization into heap array, then one bulk direct-buffer write
         val inv255 = 1f / 255f
         val meanR = IMAGENET_MEAN[0]
         val meanG = IMAGENET_MEAN[1]
@@ -538,22 +543,20 @@ class PortraitProcessor(context: Context) {
         val invStdR = 1f / IMAGENET_STD[0]
         val invStdG = 1f / IMAGENET_STD[1]
         val invStdB = 1f / IMAGENET_STD[2]
+        val planeG = planeSize
+        val planeB = planeSize * 2
 
-        // Channel 0 (R)
         for (i in 0 until planeSize) {
-            val r = ((pooledPixels504[i] ushr 16) and 0xFF) * inv255
-            pooledInputBuffer.put((r - meanR) * invStdR)
+            val px = pooledPixels504[i]
+            val r = ((px ushr 16) and 0xFF) * inv255
+            val g = ((px ushr 8) and 0xFF) * inv255
+            val b = (px and 0xFF) * inv255
+            pooledInputArray[i] = (r - meanR) * invStdR
+            pooledInputArray[planeG + i] = (g - meanG) * invStdG
+            pooledInputArray[planeB + i] = (b - meanB) * invStdB
         }
-        // Channel 1 (G)
-        for (i in 0 until planeSize) {
-            val g = ((pooledPixels504[i] ushr 8) and 0xFF) * inv255
-            pooledInputBuffer.put((g - meanG) * invStdG)
-        }
-        // Channel 2 (B)
-        for (i in 0 until planeSize) {
-            val b = (pooledPixels504[i] and 0xFF) * inv255
-            pooledInputBuffer.put((b - meanB) * invStdB)
-        }
+        pooledInputBuffer.clear()
+        pooledInputBuffer.put(pooledInputArray)
         pooledInputBuffer.rewind()
 
         val shape = if (inputRank == 5) {

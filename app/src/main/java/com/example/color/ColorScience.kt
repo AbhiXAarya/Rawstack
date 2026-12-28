@@ -265,6 +265,54 @@ object ColorScience {
         return Triple(ro, go, bo)
     }
 
+    private fun agxCurve(x: Float): Float {
+        val c = x.coerceIn(0f, 1f)
+        val x2 = c * c
+        val x4 = x2 * x2
+        return 15.5f * x4 * x2 - 40.14f * x4 * c + 31.96f * x4 -
+            6.868f * x2 * c + 0.4298f * x2 + 0.1191f * c - 0.00232f
+    }
+
+    /**
+     * Exact Troy Sobotka AgX with inset/outset matrices and balanced filmic contrast/saturation
+     * matched 1:1 with `LiveRawGlRenderer`, `LiveCameraGlRenderer`, `HdrGlRenderer`, and `JpegExporter`.
+     */
+    fun agxToneMapRgb(r: Float, g: Float, b: Float, punchy: Boolean = false): Triple<Float, Float, Float> {
+        val lr = max(0f, r)
+        val lg = max(0f, g)
+        val lb = max(0f, b)
+        val invLn2 = 1f / ln(2f)
+        val minEv = -12.47393f
+        val invSpan = 1f / (4.026069f - minEv)
+
+        // AgX Inset matrix (converted from GLSL column-major)
+        var ar = max(1e-10f, 0.84247906f * lr + 0.07843360f * lg + 0.07922375f * lb)
+        var ag = max(1e-10f, 0.04232824f * lr + 0.87846864f * lg + 0.07916613f * lb)
+        var ab = max(1e-10f, 0.04237565f * lr + 0.07843360f * lg + 0.87914297f * lb)
+
+        ar = agxCurve((ln(ar) * invLn2 - minEv) * invSpan)
+        ag = agxCurve((ln(ag) * invLn2 - minEv) * invSpan)
+        ab = agxCurve((ln(ab) * invLn2 - minEv) * invSpan)
+
+        // Filmic AgX look (balanced middle grey, deeper shadows, richer saturation)
+        val slope = if (punchy) 1.10f else 1.08f
+        val power = if (punchy) 1.30f else 1.18f
+        val sat = if (punchy) 1.40f else 1.28f
+        ar = max(0f, ar * slope).pow(power)
+        ag = max(0f, ag * slope).pow(power)
+        ab = max(0f, ab * slope).pow(power)
+        val luma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab
+        ar = max(0f, luma + sat * (ar - luma))
+        ag = max(0f, luma + sat * (ag - luma))
+        ab = max(0f, luma + sat * (ab - luma))
+
+        // AgX Outset matrix + gamma 2.2 decode
+        val or = max(0f, 1.19687900f * ar - 0.09802088f * ag - 0.09902974f * ab).pow(2.2f).coerceIn(0f, 1f)
+        val og = max(0f, -0.05289685f * ar + 1.15190313f * ag - 0.09896118f * ab).pow(2.2f).coerceIn(0f, 1f)
+        val ob = max(0f, -0.05297163f * ar - 0.09804345f * ag + 1.15107368f * ab).pow(2.2f).coerceIn(0f, 1f)
+        return Triple(or, og, ob)
+    }
+
     fun toneMapChannel(x: Float, mode: ToneMapperMode): Float {
         val v = max(0f, x)
         return when (mode) {
@@ -275,11 +323,9 @@ object ColorScience {
             }
             ToneMapperMode.LINEAR -> v.coerceIn(0f, 1f)
             else -> {
-                // AgX log-sigmoid approximation
-                val lv = (ln(max(1e-6f, v)) / ln(2f) + 12.47393f) / (4.026069f + 12.47393f)
-                val t = lv.coerceIn(0f, 1f)
-                val s = t * t * (3f - 2f * t)
-                s.pow(2.2f).coerceIn(0f, 1f)
+                val lv = (ln(max(1e-10f, v)) / ln(2f) + 12.47393f) / (4.026069f + 12.47393f)
+                val c = max(0f, agxCurve(lv) * 1.08f).pow(1.18f)
+                c.pow(2.2f).coerceIn(0f, 1f)
             }
         }
     }

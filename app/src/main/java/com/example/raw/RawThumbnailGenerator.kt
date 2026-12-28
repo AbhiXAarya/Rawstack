@@ -2,6 +2,7 @@ package com.example.raw
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import com.example.color.ColorScience
 import com.example.data.ToneMapperMode
 import kotlin.math.ln
 import kotlin.math.max
@@ -42,11 +43,8 @@ object RawThumbnailGenerator {
                         acesScalar(g),
                         acesScalar(b),
                     )
-                    else -> Triple(
-                        agxScalar(r),
-                        agxScalar(g),
-                        agxScalar(b),
-                    )
+                    ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(r, g, b, punchy = true)
+                    else -> ColorScience.agxToneMapRgb(r, g, b, punchy = false)
                 }
                 out[dy * outSize + dx] = Color.rgb(
                     (linearToSrgb(mr) * 255f).roundToInt().coerceIn(0, 255),
@@ -64,14 +62,6 @@ object RawThumbnailGenerator {
         val a = x * (x + 0.0245786f) - 0.000090537f
         val b = x * (0.983729f * x + 0.4329510f) + 0.238081f
         return (a / max(0.0001f, b)).coerceIn(0f, 1f)
-    }
-
-    private fun agxScalar(x: Float): Float {
-        val v = max(1e-6f, x)
-        val logVal = (ln(v) / ln(2f) + 12.47393f) / (4.026069f + 12.47393f)
-        val t = logVal.coerceIn(0f, 1f)
-        val s = t * t * (3f - 2f * t)
-        return s.pow(2.2f).coerceIn(0f, 1f)
     }
 
     private fun linearToSrgb(c: Float): Float {

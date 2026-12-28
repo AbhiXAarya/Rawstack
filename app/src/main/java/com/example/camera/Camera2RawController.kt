@@ -60,6 +60,7 @@ data class CameraUiTelemetry(
     val rawResolutionLabel: String = "—",
     val liveExposureNs: Long = 10_000_000L,
     val liveIso: Int = 100,
+    val livePostRawGain: Float = 1.0f,
     val liveZoomRatio: Float = 1.0f,
     val maxZoomRatio: Float = 4.0f,
     val minFocusDistance: Float = 0f,
@@ -143,6 +144,9 @@ class Camera2RawController(private val context: Context) {
 
     @Volatile
     private var lastNeutral: FloatArray = floatArrayOf(0.56f, 1.0f, 0.64f)
+
+    @Volatile
+    private var lastPostRawBoost: Int = 100
 
     @Volatile
     private var sensorOrientationDeg: Int = 90
@@ -656,6 +660,13 @@ class Camera2RawController(private val context: Context) {
                             result.get(TotalCaptureResult.SENSOR_SENSITIVITY)?.let {
                                 lastIso = it
                             }
+                            runCatching { result.get(TotalCaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) }
+                                .getOrNull()
+                                ?.let { boost ->
+                                    if (boost >= 100) {
+                                        lastPostRawBoost = boost.coerceIn(100, 400)
+                                    }
+                                }
                             result.get(TotalCaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.let { pts ->
                                 if (pts.size >= 3) {
                                     val r = pts[0].toFloat()
@@ -671,6 +682,7 @@ class Camera2RawController(private val context: Context) {
                             _telemetry.value = _telemetry.value.copy(
                                 liveExposureNs = lastExposureNs,
                                 liveIso = lastIso,
+                                livePostRawGain = (lastPostRawBoost / 100f).coerceIn(1.0f, 4.0f),
                             )
                         }
                     }
@@ -721,8 +733,24 @@ class Camera2RawController(private val context: Context) {
         settings: SensorSettings,
         chars: CameraCharacteristics?,
     ) {
+        runCatching { builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO) }
+        runCatching { builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED) }
+        runCatching { builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) }
+
         if (settings.autoExposureEnabled) {
             runCatching { builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON) }
+            runCatching { builder.set(CaptureRequest.CONTROL_AE_LOCK, afAeLocked) }
+            // Allow Vivo/MediaTek AE to drop FPS in dim light instead of capping shutter at 1/30s
+            runCatching {
+                val fpsRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                val bestLowLightRange = fpsRanges
+                    ?.filter { it.upper >= 30 }
+                    ?.minWithOrNull(compareBy<android.util.Range<Int>>({ it.lower }, { -it.upper }))
+                    ?: fpsRanges?.maxByOrNull { it.upper - it.lower }
+                if (bestLowLightRange != null) {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestLowLightRange)
+                }
+            }
             val evRange = runCatching { chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) }.getOrNull()
             val evStep = runCatching { chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() }.getOrNull() ?: 0f
             if (evRange != null && evStep > 0.001f) {
@@ -730,6 +758,7 @@ class Camera2RawController(private val context: Context) {
                 runCatching { builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps) }
             }
         } else {
+            runCatching { builder.set(CaptureRequest.CONTROL_AE_LOCK, false) }
             runCatching { builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF) }
             val expRange = runCatching { chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) }.getOrNull()
             val isoRange = runCatching { chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) }.getOrNull()
@@ -1229,7 +1258,9 @@ class Camera2RawController(private val context: Context) {
         val n = settings.frameCount.coerceIn(1, 30)
         val evStep = settings.evBracketStep
         val midIdx = n / 2
-        val baseExp = (if (settings.autoExposureEnabled) lastExposureNs else settings.manualShutterNs)
+        val evMultBias = 2.0.pow(settings.evBias.toDouble())
+        val baseExp = ((if (settings.autoExposureEnabled) lastExposureNs else settings.manualShutterNs) * evMultBias)
+            .toLong()
             .coerceIn(100_000L, 1_000_000_000L)
         val baseIso = (if (settings.autoExposureEnabled) lastIso else settings.manualIso)
             .coerceIn(50, 12800)
@@ -1520,6 +1551,10 @@ class Camera2RawController(private val context: Context) {
             }
         }.getOrNull() ?: com.example.raw.SensorNoiseModel.forIsoFallback(lastIso)
 
+        val postRawBoost = runCatching {
+            result?.get(TotalCaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+        }.getOrNull()?.takeIf { it >= 100 }?.coerceIn(100, 400) ?: lastPostRawBoost.coerceIn(100, 400)
+
         return RawBurstMetadata(
             width = width,
             height = height,
@@ -1540,6 +1575,7 @@ class Camera2RawController(private val context: Context) {
             isSyntheticTestFrame = false,
             lensShading = lscData,
             noiseModel = noiseModel,
+            postRawSensitivityBoost = postRawBoost,
         )
     }
 

@@ -31,6 +31,10 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -392,19 +396,38 @@ fun ExposureWbOverlay(
             }
 
             if (!settings.autoExposureEnabled) {
-                // ISO Chips
+                // ISO ±50 stepper + quick preset chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "ISO",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF9E9EA6),
+                        modifier = Modifier.width(34.dp),
+                    )
+                    StepMiniButton(label = "−50", testTag = "overlay_iso_minus") {
+                        onUpdateExposure(false, IsoPresets.stepBy50(settings.manualIso, -50), settings.manualShutterNs)
+                    }
+                    Text(
+                        text = "${settings.manualIso}",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = CameraYellow,
+                        modifier = Modifier.weight(1f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                    StepMiniButton(label = "+50", testTag = "overlay_iso_plus") {
+                        onUpdateExposure(false, IsoPresets.stepBy50(settings.manualIso, +50), settings.manualShutterNs)
+                    }
+                }
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    item {
-                        Text(
-                            text = "ISO",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF9E9EA6),
-                            modifier = Modifier.padding(end = 4.dp, top = 12.dp),
-                        )
-                    }
                     items(IsoPresets.ALL, key = { it }) { iso ->
                         ProChip(
                             label = "$iso",
@@ -414,19 +437,38 @@ fun ExposureWbOverlay(
                         )
                     }
                 }
-                // Shutter Chips
+                // Shutter ±5 denominator stepper + quick preset chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "S",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF9E9EA6),
+                        modifier = Modifier.width(34.dp),
+                    )
+                    StepMiniButton(label = "−5", testTag = "overlay_shutter_minus") {
+                        onUpdateExposure(false, settings.manualIso, ShutterPresets.stepDenomBy5(settings.manualShutterNs, -5))
+                    }
+                    Text(
+                        text = ShutterPresets.format(settings.manualShutterNs),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = CameraYellow,
+                        modifier = Modifier.weight(1f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                    StepMiniButton(label = "+5", testTag = "overlay_shutter_plus") {
+                        onUpdateExposure(false, settings.manualIso, ShutterPresets.stepDenomBy5(settings.manualShutterNs, +5))
+                    }
+                }
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    item {
-                        Text(
-                            text = "S",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF9E9EA6),
-                            modifier = Modifier.padding(end = 8.dp, top = 12.dp),
-                        )
-                    }
                     items(ShutterPresets.ALL, key = { it.first }) { (ns, lbl) ->
                         val selected = abs(settings.manualShutterNs - ns) < (ns / 5).coerceAtLeast(100_000L)
                         ProChip(
@@ -663,6 +705,335 @@ private fun ProChip(
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 ),
                 color = if (selected) CameraYellow else Color(0xFFD1D1D6),
+            )
+        }
+    }
+}
+
+private enum class QuickProParam { NONE, ISO, SHUTTER, WB, TINT }
+
+/**
+ * Compact 4-option Pro Bar (ISO, Shutter Speed, WB, Tint) shown directly on the main
+ * viewfinder screen across Photo, Burst, and Portrait modes.
+ *  - ISO steps by ±50
+ *  - Shutter speed denominator steps by ±5 (e.g. 1/100 ↔ 1/105)
+ */
+@Composable
+fun MainProExposureBar(
+    settings: SensorSettings,
+    liveIso: Int,
+    liveExposureNs: Long,
+    onUpdateExposure: (autoOn: Boolean, iso: Int, shutterNs: Long) -> Unit,
+    onUpdateWhiteBalance: (autoOn: Boolean, kelvin: Int, tint: Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var activeParam by remember { mutableStateOf(QuickProParam.NONE) }
+    val shownIso = if (settings.autoExposureEnabled) liveIso else settings.manualIso
+    val shownShutter = if (settings.autoExposureEnabled) liveExposureNs else settings.manualShutterNs
+    val tintInt = settings.whiteBalanceTint.roundToInt()
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Color.Black)
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (activeParam != QuickProParam.NONE) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xF0141418),
+                border = BorderStroke(1.dp, Color(0x28FFFFFF)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    when (activeParam) {
+                        QuickProParam.ISO -> {
+                            StepMiniButton(label = "−50", testTag = "iso_step_minus") {
+                                val base = if (settings.autoExposureEnabled) liveIso else settings.manualIso
+                                val keepShutter = if (settings.autoExposureEnabled) liveExposureNs else settings.manualShutterNs
+                                onUpdateExposure(false, IsoPresets.stepBy50(base, -50), keepShutter)
+                            }
+                            Text(
+                                text = if (settings.autoExposureEnabled) "ISO $liveIso (A)" else "ISO ${settings.manualIso}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp),
+                                color = if (settings.autoExposureEnabled) Color.White else CameraYellow,
+                                modifier = Modifier.weight(1f),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            )
+                            StepMiniButton(label = "+50", testTag = "iso_step_plus") {
+                                val base = if (settings.autoExposureEnabled) liveIso else settings.manualIso
+                                val keepShutter = if (settings.autoExposureEnabled) liveExposureNs else settings.manualShutterNs
+                                onUpdateExposure(false, IsoPresets.stepBy50(base, +50), keepShutter)
+                            }
+                            ProAutoChip(
+                                active = settings.autoExposureEnabled,
+                                testTag = "quick_iso_auto",
+                                onClick = {
+                                    onUpdateExposure(!settings.autoExposureEnabled, shownIso.coerceIn(50, 12800), shownShutter)
+                                },
+                            )
+                        }
+                        QuickProParam.SHUTTER -> {
+                            StepMiniButton(label = "−5", testTag = "shutter_step_minus") {
+                                val keepIso = if (settings.autoExposureEnabled) liveIso else settings.manualIso
+                                val base = if (settings.autoExposureEnabled) liveExposureNs else settings.manualShutterNs
+                                onUpdateExposure(false, keepIso.coerceIn(50, 12800), ShutterPresets.stepDenomBy5(base, -5))
+                            }
+                            Text(
+                                text = if (settings.autoExposureEnabled) "S ${ShutterPresets.format(liveExposureNs)} (A)" else "S ${ShutterPresets.format(settings.manualShutterNs)}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold, fontSize = 12.sp),
+                                color = if (settings.autoExposureEnabled) Color.White else CameraYellow,
+                                modifier = Modifier.weight(1f),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            )
+                            StepMiniButton(label = "+5", testTag = "shutter_step_plus") {
+                                val keepIso = if (settings.autoExposureEnabled) liveIso else settings.manualIso
+                                val base = if (settings.autoExposureEnabled) liveExposureNs else settings.manualShutterNs
+                                onUpdateExposure(false, keepIso.coerceIn(50, 12800), ShutterPresets.stepDenomBy5(base, +5))
+                            }
+                            ProAutoChip(
+                                active = settings.autoExposureEnabled,
+                                testTag = "quick_shutter_auto",
+                                onClick = {
+                                    onUpdateExposure(!settings.autoExposureEnabled, shownIso.coerceIn(50, 12800), shownShutter)
+                                },
+                            )
+                        }
+                        QuickProParam.WB -> {
+                            StepMiniButton(label = "−", testTag = "wb_step_minus") {
+                                onUpdateWhiteBalance(
+                                    false,
+                                    (settings.whiteBalanceKelvin - 100).coerceIn(2500, 9000),
+                                    settings.whiteBalanceTint,
+                                )
+                            }
+                            Slider(
+                                value = settings.whiteBalanceKelvin.toFloat(),
+                                onValueChange = {
+                                    onUpdateWhiteBalance(false, (it / 50f).roundToInt() * 50, settings.whiteBalanceTint)
+                                },
+                                valueRange = 2500f..9000f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = CameraYellow,
+                                    activeTrackColor = CameraYellow,
+                                    inactiveTrackColor = Color(0x33FFFFFF),
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("quick_wb_slider"),
+                            )
+                            StepMiniButton(label = "+", testTag = "wb_step_plus") {
+                                onUpdateWhiteBalance(
+                                    false,
+                                    (settings.whiteBalanceKelvin + 100).coerceIn(2500, 9000),
+                                    settings.whiteBalanceTint,
+                                )
+                            }
+                            ProAutoChip(
+                                active = settings.autoWhiteBalanceEnabled,
+                                testTag = "quick_wb_auto",
+                                onClick = {
+                                    onUpdateWhiteBalance(!settings.autoWhiteBalanceEnabled, settings.whiteBalanceKelvin, settings.whiteBalanceTint)
+                                },
+                            )
+                        }
+                        QuickProParam.TINT -> {
+                            StepMiniButton(label = "−", testTag = "tint_step_minus") {
+                                onUpdateWhiteBalance(
+                                    false,
+                                    settings.whiteBalanceKelvin,
+                                    (settings.whiteBalanceTint - 1f).coerceIn(-50f, 50f),
+                                )
+                            }
+                            Slider(
+                                value = settings.whiteBalanceTint,
+                                onValueChange = {
+                                    onUpdateWhiteBalance(false, settings.whiteBalanceKelvin, it.roundToInt().toFloat())
+                                },
+                                valueRange = -50f..50f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(0xFF4ADE80),
+                                    activeTrackColor = Color(0xFFE879F9),
+                                    inactiveTrackColor = Color(0xFF22C55E).copy(alpha = 0.55f),
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("quick_tint_slider"),
+                            )
+                            StepMiniButton(label = "+", testTag = "tint_step_plus") {
+                                onUpdateWhiteBalance(
+                                    false,
+                                    settings.whiteBalanceKelvin,
+                                    (settings.whiteBalanceTint + 1f).coerceIn(-50f, 50f),
+                                )
+                            }
+                            ProAutoChip(
+                                active = settings.autoWhiteBalanceEnabled,
+                                testTag = "quick_tint_auto",
+                                onClick = {
+                                    onUpdateWhiteBalance(!settings.autoWhiteBalanceEnabled, settings.whiteBalanceKelvin, settings.whiteBalanceTint)
+                                },
+                            )
+                        }
+                        QuickProParam.NONE -> Unit
+                    }
+                }
+            }
+        }
+
+        // Always-visible 4-option row: ISO | Shutter | WB | Tint
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickProCell(
+                title = "ISO",
+                value = if (settings.autoExposureEnabled) "${shownIso}A" else "$shownIso",
+                active = activeParam == QuickProParam.ISO,
+                isManual = !settings.autoExposureEnabled,
+                testTag = "quick_bar_iso",
+                modifier = Modifier.weight(1f),
+                onClick = { activeParam = if (activeParam == QuickProParam.ISO) QuickProParam.NONE else QuickProParam.ISO },
+            )
+            QuickProCell(
+                title = "S",
+                value = if (settings.autoExposureEnabled) "${ShutterPresets.formatCompact(shownShutter)}A" else ShutterPresets.formatCompact(shownShutter),
+                active = activeParam == QuickProParam.SHUTTER,
+                isManual = !settings.autoExposureEnabled,
+                testTag = "quick_bar_shutter",
+                modifier = Modifier.weight(1f),
+                onClick = { activeParam = if (activeParam == QuickProParam.SHUTTER) QuickProParam.NONE else QuickProParam.SHUTTER },
+            )
+            QuickProCell(
+                title = "WB",
+                value = if (settings.autoWhiteBalanceEnabled) "Auto" else "${settings.whiteBalanceKelvin}K",
+                active = activeParam == QuickProParam.WB,
+                isManual = !settings.autoWhiteBalanceEnabled,
+                testTag = "quick_bar_wb",
+                modifier = Modifier.weight(1f),
+                onClick = { activeParam = if (activeParam == QuickProParam.WB) QuickProParam.NONE else QuickProParam.WB },
+            )
+            QuickProCell(
+                title = "TINT",
+                value = if (settings.autoWhiteBalanceEnabled) "Auto" else if (tintInt > 0) "+$tintInt" else "$tintInt",
+                active = activeParam == QuickProParam.TINT,
+                isManual = !settings.autoWhiteBalanceEnabled && tintInt != 0,
+                testTag = "quick_bar_tint",
+                modifier = Modifier.weight(1f),
+                onClick = { activeParam = if (activeParam == QuickProParam.TINT) QuickProParam.NONE else QuickProParam.TINT },
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickProCell(
+    title: String,
+    value: String,
+    active: Boolean,
+    isManual: Boolean,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = when {
+            active -> CameraYellow.copy(alpha = 0.20f)
+            isManual -> Color(0xFF1E1C12)
+            else -> Color(0xFF151518)
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                active -> CameraYellow
+                isManual -> CameraYellow.copy(alpha = 0.45f)
+                else -> Color(0x22FFFFFF)
+            },
+        ),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .testTag(testTag),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Medium),
+                color = if (active || isManual) CameraYellow.copy(alpha = 0.9f) else Color(0xFF9E9EA6),
+                maxLines = 1,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                color = if (active || isManual) CameraYellow else Color.White,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StepMiniButton(
+    label: String,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = Color(0xFF26262B),
+        border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag(testTag),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                color = Color.White,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProAutoChip(
+    active: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) CameraYellow else Color(0xFF26262B),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag(testTag),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "AUTO",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                color = if (active) Color.Black else Color(0xFFD1D1D6),
             )
         }
     }

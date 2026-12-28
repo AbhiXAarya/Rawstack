@@ -16,7 +16,9 @@ internal object ParallelExec {
 
     private val threadId = AtomicInteger(1)
 
-    val workerCount: Int = min(6, max(2, Runtime.getRuntime().availableProcessors() - 1))
+    // Tuned for mobile big.LITTLE (e.g., Dimensity 7200 2×A715 + 6×A510): 4 workers keep big cores
+    // saturated without straggler tail latency or excessive thermal/battery drain.
+    val workerCount: Int = min(4, max(2, Runtime.getRuntime().availableProcessors() / 2))
 
     private val executor: ExecutorService by lazy {
         Executors.newFixedThreadPool(workerCount) { r ->

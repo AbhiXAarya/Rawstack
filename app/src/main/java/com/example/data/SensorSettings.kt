@@ -231,10 +231,38 @@ object ShutterPresets {
         return if (sec >= 0.45) "${"%.1f".format(sec)}s"
         else "1/${(1.0 / sec).toInt().coerceAtLeast(1)}s"
     }
+
+    fun formatCompact(ns: Long): String {
+        if (ns <= 0L) return "1/100"
+        val sec = ns / 1_000_000_000.0
+        return if (sec >= 0.45) "${"%.1f".format(sec)}s"
+        else "1/${(1.0 / sec).toInt().coerceAtLeast(1)}"
+    }
+
+    /**
+     * Steps shutter speed denominator by [delta] (default ±5, e.g. 1/100 ↔ 1/105 ↔ 1/110).
+     * Snaps cleanly to the nearest multiple of 5 when coming from an arbitrary AE value.
+     */
+    fun stepDenomBy5(currentNs: Long, delta: Int): Long {
+        val safeNs = currentNs.coerceIn(250_000L, 4_000_000_000L)
+        val rawDenom = (1_000_000_000.0 / safeNs.toDouble()).toInt().coerceIn(5, 4000)
+        val snapped = ((rawDenom + 2) / 5) * 5
+        val nextDenom = (snapped + delta).coerceIn(5, 4000)
+        return (1_000_000_000L / nextDenom.toLong()).coerceIn(250_000L, 200_000_000L)
+    }
 }
 
 object IsoPresets {
-    val ALL = listOf(50, 100, 200, 400, 800, 1600, 3200, 6400)
+    val ALL = listOf(50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1200, 1600, 2400, 3200, 6400)
+
+    /**
+     * Steps ISO by [delta] (default ±50, e.g. 100 ↔ 150 ↔ 200).
+     * Snaps cleanly to the nearest multiple of 50 when coming from an arbitrary AE value.
+     */
+    fun stepBy50(currentIso: Int, delta: Int): Int {
+        val snapped = ((currentIso.coerceIn(50, 12800) + 25) / 50) * 50
+        return (snapped + delta).coerceIn(50, 12800)
+    }
 }
 
 data class SensorSettings(
@@ -269,7 +297,7 @@ data class SensorSettings(
     val temporalDenoiseEnabled: Boolean = true,
     val temporalDenoiseStrength: Float = 0.60f,
     val chromaDenoiseEnabled: Boolean = true,
-    val chromaDenoiseStrength: Float = 0.55f,
+    val chromaDenoiseStrength: Float = 0.78f,
     val luminanceDenoiseEnabled: Boolean = false,
     val luminanceDenoiseStrength: Float = 0.35f,
     val lutStrength: Float = 1.0f,

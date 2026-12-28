@@ -419,6 +419,7 @@ fun ViewfinderScreen(
         settings.focusPeakingEnabled,
         settings.lookContrast,
         settings.lookSaturation,
+        telemetry.livePostRawGain,
         holdingBypass,
         splitCompareActive,
         splitRatio,
@@ -430,7 +431,7 @@ fun ViewfinderScreen(
             luminanceDenoiseStrength = if (settings.luminanceDenoiseEnabled) settings.luminanceDenoiseStrength else 0f,
             aspectW = settings.aspectRatio.ratioW,
             aspectH = settings.aspectRatio.ratioH,
-            exposureGain = 1.0f,
+            exposureGain = telemetry.livePostRawGain.coerceIn(1.0f, 4.0f),
             zebraEnabled = settings.zebraClippingEnabled,
             focusPeakingEnabled = settings.focusPeakingEnabled,
             bypassLook = holdingBypass,
@@ -1145,15 +1146,24 @@ fun ViewfinderScreen(
             )
         }
 
+        // 2c. Persistent Main-Screen Pro Strip (ISO ±50 | Shutter ±5 | WB | Tint) across Photo, Burst & Portrait
+        MainProExposureBar(
+            settings = settings,
+            liveIso = telemetry.liveIso,
+            liveExposureNs = telemetry.liveExposureNs,
+            onUpdateExposure = onUpdateExposure,
+            onUpdateWhiteBalance = onUpdateWhiteBalance,
+        )
+
         // 3. Pitch-black Bottom Mode Strip (Burst, Photo, Portrait) + Shutter Deck
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(top = 12.dp, bottom = 18.dp),
+                .padding(top = 6.dp, bottom = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
                 CaptureMode.entries.forEach { mode ->

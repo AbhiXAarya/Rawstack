@@ -569,9 +569,13 @@ vec3 agxToneMap(vec3 val, bool punchy) {
     val = agxDefaultContrastApprox(val);
 
     if (punchy) {
+        val = pow(max(val * 1.10, vec3(0.0)), vec3(1.30));
         vec3 luma = vec3(dot(val, vec3(0.2126, 0.7152, 0.0722)));
-        val = pow(max(val, vec3(0.0)), vec3(1.30));
-        val = luma + 1.38 * (val - luma);
+        val = max(luma + 1.40 * (val - luma), vec3(0.0));
+    } else {
+        val = pow(max(val * 1.08, vec3(0.0)), vec3(1.18));
+        vec3 luma = vec3(dot(val, vec3(0.2126, 0.7152, 0.0722)));
+        val = max(luma + 1.28 * (val - luma), vec3(0.0));
     }
 
     val = agxOutset * val;

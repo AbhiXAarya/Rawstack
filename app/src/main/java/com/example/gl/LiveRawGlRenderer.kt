@@ -549,6 +549,10 @@ vec3 agxToneMap(vec3 val) {
     val = max(val, vec3(1e-10));
     val = (log2(val) - (-12.47393)) / (4.026069 - (-12.47393));
     val = agxCurve(clamp(val, 0.0, 1.0));
+    // Filmic AgX look: restores rich contrast & saturation while keeping mid-grey exposure balanced
+    val = pow(max(val * 1.08, vec3(0.0)), vec3(1.18));
+    float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
+    val = max(vec3(luma) + 1.28 * (val - vec3(luma)), vec3(0.0));
     val = agxOutset * val;
     return clamp(pow(max(val, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
 }
@@ -588,7 +592,7 @@ void main() {
         vec3 chroma0 = recLin - vec3(y0);
         vec3 chromaAvg = avg - vec3(yAvg);
         float yOut = mix(y0, yAvg, uLumaNr * 0.8);
-        vec3 cOut = mix(chroma0, chromaAvg, uChromaNr * 0.92);
+        vec3 cOut = mix(chroma0, chromaAvg, clamp(uChromaNr * 1.25, 0.0, 1.0));
         recLin = max(vec3(yOut) + cOut, vec3(0.0));
     }
 

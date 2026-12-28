@@ -97,29 +97,32 @@ fun LutPickerOverlay(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp),
-        shape = RoundedCornerShape(20.dp),
+            .padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(16.dp),
         color = CameraSheetBg,
         border = BorderStroke(1.dp, CameraSheetBorder),
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp),
+                    .padding(start = 12.dp, end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.panel_luts_title),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
                         color = Color.White,
                     )
                     Surface(
@@ -128,9 +131,9 @@ fun LutPickerOverlay(
                     ) {
                         Text(
                             text = if (gpuPreviewEnabled) "RAW → REC.709" else "ANDROID PREVIEW",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                             color = if (gpuPreviewEnabled) CameraYellow else Color(0xFFB0B0B6),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                 }
@@ -142,14 +145,14 @@ fun LutPickerOverlay(
                         imageVector = Icons.Outlined.Close,
                         contentDescription = stringResource(R.string.cd_close_panel),
                         tint = Color.White,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
 
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 // None card
                 item(key = "lut_none") {
@@ -157,19 +160,19 @@ fun LutPickerOverlay(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(72.dp)
+                            .width(56.dp)
                             .clickable { onSelectLut(null) }
                             .testTag("lut_item_none"),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(50.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(Color(0xFF1F1F22))
                                 .border(
                                     width = if (selected) 2.dp else 1.dp,
                                     color = if (selected) CameraYellow else Color(0x33FFFFFF),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(10.dp),
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -177,13 +180,13 @@ fun LutPickerOverlay(
                                 imageVector = Icons.Outlined.Block,
                                 contentDescription = "Disable LUT",
                                 tint = if (selected) CameraYellow else Color(0xFFB0B0B6),
-                                modifier = Modifier.size(24.dp),
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = "None",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                             color = if (selected) CameraYellow else Color(0xFFD1D1D6),
                             maxLines = 1,
                         )
@@ -196,18 +199,18 @@ fun LutPickerOverlay(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(72.dp)
+                            .width(56.dp)
                             .clickable { onSelectLut(entry) }
                             .testTag("lut_item_${entry.id}"),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(50.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .border(
                                     width = if (selected) 2.dp else 1.dp,
                                     color = if (selected) CameraYellow else Color(0x33FFFFFF),
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(10.dp),
                                 ),
                         ) {
                             Image(
@@ -219,23 +222,23 @@ fun LutPickerOverlay(
                             // Lattice size badge (e.g., 33³)
                             Surface(
                                 color = Color(0xB8000000),
-                                shape = RoundedCornerShape(4.dp),
+                                shape = RoundedCornerShape(3.dp),
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .padding(4.dp),
+                                    .padding(3.dp),
                             ) {
                                 Text(
                                     text = "${entry.lut.size}³",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                                     color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 0.5.dp),
                                 )
                             }
                         }
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = entry.lut.title,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                             color = if (selected) CameraYellow else Color(0xFFD1D1D6),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -248,29 +251,29 @@ fun LutPickerOverlay(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(72.dp)
+                            .width(56.dp)
                             .clickable { onImportCube() }
                             .testTag("import_cube_lut_button"),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .size(50.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(Color(0xFF1A1A1E))
-                                .border(1.dp, CameraYellow.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
+                                .border(1.dp, CameraYellow.copy(alpha = 0.6f), RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Add,
                                 contentDescription = stringResource(R.string.load_cube_lut),
                                 tint = CameraYellow,
-                                modifier = Modifier.size(26.dp),
+                                modifier = Modifier.size(22.dp),
                             )
                         }
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = "Import",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                             color = CameraYellow,
                             maxLines = 1,
                         )
@@ -281,9 +284,9 @@ fun LutPickerOverlay(
             if (importedLuts.isEmpty()) {
                 Text(
                     text = stringResource(R.string.lut_empty_hint),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                     color = Color(0xFF9E9EA6),
-                    modifier = Modifier.padding(horizontal = 16.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp),
                 )
             }
 
@@ -293,15 +296,15 @@ fun LutPickerOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = if (selectedEntry.isBuiltIn) 16.dp else 6.dp),
+                        .padding(start = 12.dp, end = if (selectedEntry.isBuiltIn) 12.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = "Mix ${(lutStrength * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         color = Color(0xFFD1D1D6),
-                        modifier = Modifier.width(62.dp),
+                        modifier = Modifier.width(54.dp),
                     )
                     Slider(
                         value = lutStrength,
@@ -325,21 +328,21 @@ fun LutPickerOverlay(
                                 imageVector = Icons.Outlined.DeleteOutline,
                                 contentDescription = "Remove LUT",
                                 tint = Color(0xFFEF4444),
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
                 }
             }
 
-            // 2D Drag Pad for live Contrast (Y-axis) x Saturation (X-axis)
+            // Compact 2D Drag Pad for live Contrast (Y-axis) x Saturation (X-axis)
             LookStyleDragPad(
                 contrast = lookContrast,
                 saturation = lookSaturation,
                 onChange = onChangeLookStyle,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = 12.dp),
             )
         }
     }
@@ -362,7 +365,7 @@ private fun LookStyleDragPad(
 
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -371,11 +374,14 @@ private fun LookStyleDragPad(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "Contrast & Saturation",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     color = Color.White,
                 )
                 Surface(
@@ -386,9 +392,9 @@ private fun LookStyleDragPad(
                     val sStr = if (sPct > 0) "+$sPct" else "$sPct"
                     Text(
                         text = "C $cStr · S $sStr",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                         color = if (isModified) CameraYellow else Color(0xFFB0B0B6),
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
             }
@@ -396,14 +402,14 @@ private fun LookStyleDragPad(
                 Text(
                     text = "Reset",
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                     ),
                     color = CameraYellow,
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .clickable { onChange(0f, 0f) }
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
                         .testTag("reset_look_pad_button"),
                 )
             }
@@ -412,10 +418,10 @@ private fun LookStyleDragPad(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(136.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .height(82.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .background(Color(0xFF161619))
-                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
                 .pointerInput(Unit) {
                     detectTapGestures { pos ->
                         val w = size.width.coerceAtLeast(1).toFloat()
@@ -441,16 +447,16 @@ private fun LookStyleDragPad(
                 val w = size.width
                 val h = size.height
 
-                // Subtle dot-matrix grid (7 cols x 5 rows)
-                val cols = 7
-                val rows = 5
+                // Compact dot-matrix grid (5 cols x 4 rows)
+                val cols = 5
+                val rows = 4
                 for (r in 1 until rows) {
                     val py = h * r / rows
                     for (c in 1 until cols) {
                         val px = w * c / cols
                         drawCircle(
                             color = Color(0x28FFFFFF),
-                            radius = 1.6.dp.toPx(),
+                            radius = 1.2.dp.toPx(),
                             center = Offset(px, py),
                         )
                     }
@@ -461,8 +467,8 @@ private fun LookStyleDragPad(
                 drawLine(Color(0x38FFFFFF), Offset(0f, h / 2f), Offset(w, h / 2f), 1.dp.toPx())
 
                 // Draggable puck position: X = saturation (-1..+1), Y = -contrast (+1 at top)
-                val px = ((saturation + 1f) * 0.5f * w).coerceIn(14.dp.toPx(), w - 14.dp.toPx())
-                val py = ((1f - contrast) * 0.5f * h).coerceIn(14.dp.toPx(), h - 14.dp.toPx())
+                val px = ((saturation + 1f) * 0.5f * w).coerceIn(11.dp.toPx(), w - 11.dp.toPx())
+                val py = ((1f - contrast) * 0.5f * h).coerceIn(11.dp.toPx(), h - 11.dp.toPx())
 
                 // Subtle tether to origin when adjusted
                 if (isModified) {
@@ -470,7 +476,7 @@ private fun LookStyleDragPad(
                         color = CameraYellow.copy(alpha = 0.45f),
                         start = Offset(w / 2f, h / 2f),
                         end = Offset(px, py),
-                        strokeWidth = 1.5.dp.toPx(),
+                        strokeWidth = 1.25.dp.toPx(),
                         cap = StrokeCap.Round,
                     )
                 }
@@ -478,17 +484,17 @@ private fun LookStyleDragPad(
                 // Outer glow + solid yellow puck with crisp inner dot
                 drawCircle(
                     color = CameraYellow.copy(alpha = 0.24f),
-                    radius = 16.dp.toPx(),
+                    radius = 12.dp.toPx(),
                     center = Offset(px, py),
                 )
                 drawCircle(
                     color = CameraYellow,
-                    radius = 10.dp.toPx(),
+                    radius = 7.5.dp.toPx(),
                     center = Offset(px, py),
                 )
                 drawCircle(
                     color = Color.Black,
-                    radius = 3.5.dp.toPx(),
+                    radius = 2.5.dp.toPx(),
                     center = Offset(px, py),
                 )
             }
@@ -496,35 +502,35 @@ private fun LookStyleDragPad(
             // Axis micro-labels
             Text(
                 text = "CONTRAST +",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                 color = Color(0x88FFFFFF),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 5.dp),
+                    .padding(top = 3.dp),
             )
             Text(
                 text = "SOFT",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                 color = Color(0x88FFFFFF),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 5.dp),
+                    .padding(bottom = 3.dp),
             )
             Text(
                 text = "MUTED",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                 color = Color(0x88FFFFFF),
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .padding(start = 8.dp),
+                    .padding(start = 6.dp),
             )
             Text(
                 text = "VIVID",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                 color = Color(0x88FFFFFF),
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .padding(end = 8.dp),
+                    .padding(end = 6.dp),
             )
         }
     }

@@ -770,9 +770,10 @@ object ProNoiseEngine {
         val total = w * h
         val cbOut = FloatArray(total)
         val crOut = FloatArray(total)
-        val sigmaC = 0.055f + strength * 0.16f
+        val sigmaC = 0.095f + strength * 0.28f
         val invSigmaC2 = 1f / max(1e-6f, sigmaC * sigmaC)
         val invSpatial2 = 1f / (2f * 1.45f * 1.45f)
+        val blend = (strength * 1.18f).coerceIn(0f, 1f)
 
         ParallelExec.parallelRows(h) { yStart, yEnd ->
             for (y in yStart until yEnd) {
@@ -784,7 +785,7 @@ object ProNoiseEngine {
                     val cb0 = cbSrc[c]
                     val cr0 = crSrc[c]
 
-                    val lumaTol = 0.026f + 0.042f * max(0f, y0)
+                    val lumaTol = 0.036f + 0.058f * max(0f, y0)
                     val lumaHardCut = lumaTol * 2.1f
                     val invEdge2 = 1f / max(1e-6f, lumaTol * lumaTol)
 
@@ -809,8 +810,8 @@ object ProNoiseEngine {
                             wSum += wt
                         }
                     }
-                    cbOut[c] = cb0 + ((cbSum / wSum) - cb0) * strength
-                    crOut[c] = cr0 + ((crSum / wSum) - cr0) * strength
+                    cbOut[c] = cb0 + ((cbSum / wSum) - cb0) * blend
+                    crOut[c] = cr0 + ((crSum / wSum) - cr0) * blend
                 }
             }
         }
@@ -836,8 +837,9 @@ object ProNoiseEngine {
         val steps = intArrayOf(2, 4, 8)
         val kernel = intArrayOf(-2, -1, 0, 1, 2)
         val kWeights = floatArrayOf(1f, 4f, 6f, 4f, 1f)
-        val sigmaC = 0.08f + strength * 0.22f
+        val sigmaC = 0.13f + strength * 0.36f
         val invSigmaC2 = 1f / max(1e-6f, sigmaC * sigmaC)
+        val blend = (strength * 1.20f).coerceIn(0f, 1f)
 
         for (step in steps) {
             val cbIn = cbCur
@@ -852,7 +854,7 @@ object ProNoiseEngine {
                         val cb0 = cbIn[c]
                         val cr0 = crIn[c]
 
-                        val lumaTol = 0.024f + 0.040f * max(0f, y0)
+                        val lumaTol = 0.036f + 0.056f * max(0f, y0)
                         val lumaHardCut = lumaTol * 2.0f
                         val invEdge2 = 1f / max(1e-6f, lumaTol * lumaTol)
 
@@ -879,8 +881,8 @@ object ProNoiseEngine {
                         }
 
                         if (wSum > 1e-5f) {
-                            cbNext[c] = cb0 + ((cbSum / wSum) - cb0) * strength
-                            crNext[c] = cr0 + ((crSum / wSum) - cr0) * strength
+                            cbNext[c] = cb0 + ((cbSum / wSum) - cb0) * blend
+                            crNext[c] = cr0 + ((crSum / wSum) - cr0) * blend
                         } else {
                             cbNext[c] = cb0
                             crNext[c] = cr0
