@@ -419,34 +419,67 @@ class PortraitProcessor(context: Context) {
                 maskDeferred.await() to depthDeferred.await()
             }
 
-            val (maskData, maskW, maskH) = maskResult
+            val (rawMaskData, rawMaskW, rawMaskH) = maskResult
             val usedDepthModel: Boolean
-            val depthData: FloatArray
-            val depthW: Int
-            val depthH: Int
+            val rawDepthData: FloatArray
+            val rawDepthW: Int
+            val rawDepthH: Int
 
             if (depthResult != null) {
                 usedDepthModel = true
-                depthData = depthResult.first
-                depthW = depthResult.second
-                depthH = depthResult.third
+                rawDepthData = depthResult.first
+                rawDepthW = depthResult.second
+                rawDepthH = depthResult.third
             } else {
                 // Graceful fallback if .onnx model hasn't been added to assets yet
                 usedDepthModel = false
-                depthData = maskData.copyOf()
-                depthW = maskW
-                depthH = maskH
+                rawDepthData = rawMaskData.copyOf()
+                rawDepthW = rawMaskW
+                rawDepthH = rawMaskH
+            }
+
+            // Refine coarse ML Kit mask & DA3-SMALL depth against true 3-channel RGB color edges
+            // so foliage/background fragments snap cleanly off clothing and hair boundaries.
+            val (refinedMask, refinedDepth) = coroutineScope {
+                val mDef = async(Dispatchers.Default) {
+                    val trimmed = EdgeRefiner.trimIsolatedMaskFringe(rawMaskData, rawMaskW, rawMaskH)
+                    EdgeRefiner.refineWithRgbJointBilateral(
+                        map = trimmed,
+                        mapW = rawMaskW,
+                        mapH = rawMaskH,
+                        guideBitmap = sourceBitmap,
+                        maxGuideEdge = 640,
+                        radius = 4,
+                        sigmaColor = 0.075f,
+                        sigmaSpace = 3.2f,
+                        isMask = true,
+                    )
+                }
+                val dDef = async(Dispatchers.Default) {
+                    EdgeRefiner.refineWithRgbJointBilateral(
+                        map = rawDepthData,
+                        mapW = rawDepthW,
+                        mapH = rawDepthH,
+                        guideBitmap = sourceBitmap,
+                        maxGuideEdge = 512,
+                        radius = 4,
+                        sigmaColor = 0.090f,
+                        sigmaSpace = 3.4f,
+                        isMask = false,
+                    )
+                }
+                mDef.await() to dDef.await()
             }
 
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
             PortraitCaptureMaps(
                 sourceBitmap = sourceBitmap,
-                depthData = depthData,
-                depthWidth = depthW,
-                depthHeight = depthH,
-                maskData = maskData,
-                maskWidth = maskW,
-                maskHeight = maskH,
+                depthData = refinedDepth.first,
+                depthWidth = refinedDepth.second,
+                depthHeight = refinedDepth.third,
+                maskData = refinedMask.first,
+                maskWidth = refinedMask.second,
+                maskHeight = refinedMask.third,
                 usedDepthModel = usedDepthModel,
                 executionProvider = _activeProvider.value,
                 inferenceTimeMs = elapsedMs,
@@ -472,19 +505,25 @@ class PortraitProcessor(context: Context) {
         ).also { pooledModelBitmap = it }
 
         modelCanvas.setBitmap(dst)
+        modelCanvas.drawColor(android.graphics.Color.BLACK)
         modelMatrix.reset()
         val srcW = source.width.toFloat().coerceAtLeast(1f)
         val srcH = source.height.toFloat().coerceAtLeast(1f)
+        val rotW = if (rotationDegrees % 180 != 0) srcH else srcW
+        val rotH = if (rotationDegrees % 180 != 0) srcW else srcH
+        // Aspect-preserving letterbox into 504×504 prevents stretching heads/shoulders on 4:3/16:9 RAW frames
+        val fitScale = min(MODEL_INPUT_SIZE / rotW, MODEL_INPUT_SIZE / rotH)
+        val drawnW = rotW * fitScale
+        val drawnH = rotH * fitScale
+        val padLeft = (MODEL_INPUT_SIZE - drawnW) * 0.5f
+        val padTop = (MODEL_INPUT_SIZE - drawnH) * 0.5f
+
+        modelMatrix.postTranslate(-srcW * 0.5f, -srcH * 0.5f)
         if (rotationDegrees != 0) {
-            modelMatrix.postTranslate(-srcW * 0.5f, -srcH * 0.5f)
             modelMatrix.postRotate(rotationDegrees.toFloat())
-            val rotatedW = if (rotationDegrees % 180 != 0) srcH else srcW
-            val rotatedH = if (rotationDegrees % 180 != 0) srcW else srcH
-            modelMatrix.postScale(MODEL_INPUT_SIZE / rotatedW, MODEL_INPUT_SIZE / rotatedH)
-            modelMatrix.postTranslate(MODEL_INPUT_SIZE * 0.5f, MODEL_INPUT_SIZE * 0.5f)
-        } else {
-            modelMatrix.setScale(MODEL_INPUT_SIZE / srcW, MODEL_INPUT_SIZE / srcH)
         }
+        modelMatrix.postScale(fitScale, fitScale)
+        modelMatrix.postTranslate(MODEL_INPUT_SIZE * 0.5f, MODEL_INPUT_SIZE * 0.5f)
         modelCanvas.drawBitmap(source, modelMatrix, modelPaint)
 
         val planeSize = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
@@ -551,9 +590,19 @@ class PortraitProcessor(context: Context) {
                     else -> error("Unsupported DA3-SMALL output data type: ${outInfo.type}")
                 }
 
+                // Crop out the letterbox region so returned depth aligns 1:1 with the photo UV frame
+                val x0 = ((padLeft / MODEL_INPUT_SIZE) * outW).toInt().coerceIn(0, outW - 1)
+                val y0 = ((padTop / MODEL_INPUT_SIZE) * outH).toInt().coerceIn(0, outH - 1)
+                val cw = ((drawnW / MODEL_INPUT_SIZE) * outW).toInt().coerceIn(1, outW - x0)
+                val ch = ((drawnH / MODEL_INPUT_SIZE) * outH).toInt().coerceIn(1, outH - y0)
+                val croppedRaw = FloatArray(cw * ch)
+                for (cy in 0 until ch) {
+                    System.arraycopy(rawBuf, (y0 + cy) * outW + x0, croppedRaw, cy * cw, cw)
+                }
+
                 // DA3-SMALL outputs true depth (larger = farther); invert to shader convention (0 = far, 1 = close)
-                val normalized = normalizeDepthRobust(rawBuf, count, invertDepth = true)
-                return Triple(normalized, outW, outH)
+                val normalized = normalizeDepthRobust(croppedRaw, cw * ch, invertDepth = true)
+                return Triple(normalized, cw, ch)
             }
         }
     }

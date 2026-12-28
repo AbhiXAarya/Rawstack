@@ -189,7 +189,7 @@ fun ViewfinderScreen(
     onChangePortraitAperture: (Float) -> Unit,
     onSelectPortraitBokehStyle: (BokehStyle) -> Unit,
     onSetPortraitFocusPoint: (Float, Float) -> Unit,
-    onShutterPortrait: (Bitmap?) -> Unit,
+    onShutterPortrait: (useHardware: Boolean, fallbackBitmap: Bitmap?) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -239,7 +239,7 @@ fun ViewfinderScreen(
                     val tv = textureViewRef
                     if (tv != null && tv.isAvailable) tv.getBitmap() else null
                 }.getOrNull()
-                onShutterPortrait(snap)
+                onShutterPortrait(canHardwareCapture, snap)
             }
         }
     }

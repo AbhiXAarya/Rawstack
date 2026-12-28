@@ -293,8 +293,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.Default) {
             try {
+                // Ensure Portrait JPEG export has crisp high-resolution bokeh rendering even when sourced from TextureView
+                val src = maps.sourceBitmap
+                val maxEdge = maxOf(src.width, src.height)
+                var upscaled: Bitmap? = null
+                val renderSource = if (maxEdge < 2800) {
+                    runCatching {
+                        val scale = (3840f / maxEdge.toFloat()).coerceIn(1f, 3.0f)
+                        val tw = (src.width * scale).toInt().coerceAtLeast(1)
+                        val th = (src.height * scale).toInt().coerceAtLeast(1)
+                        Bitmap.createScaledBitmap(src, tw, th, true).also {
+                            if (it !== src) upscaled = it
+                        }
+                    }.getOrDefault(src)
+                } else {
+                    src
+                }
+
                 val frame = BokehFrameData(
-                    imageBitmap = maps.sourceBitmap,
+                    imageBitmap = renderSource,
                     depthData = maps.depthData,
                     depthWidth = maps.depthWidth,
                     depthHeight = maps.depthHeight,
@@ -302,7 +319,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     maskWidth = maps.maskWidth,
                     maskHeight = maps.maskHeight,
                 )
-                val rendered = BokehRenderer.renderOffscreen(frame, params)
+                val rendered = try {
+                    BokehRenderer.renderOffscreen(frame, params)
+                } catch (_: OutOfMemoryError) {
+                    System.gc()
+                    BokehRenderer.renderOffscreen(frame.copy(imageBitmap = src), params)
+                } finally {
+                    upscaled?.let { if (!it.isRecycled) it.recycle() }
+                }
+
+                val (jpegBytes, usedQuality) = JpegExporter.encodeAdaptiveJpeg(
+                    bitmap = rendered,
+                    minBytes = JpegExporter.TARGET_MIN_BYTES,
+                    maxBytes = JpegExporter.TARGET_MAX_BYTES,
+                    initialQuality = 98,
+                )
+
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 val styleTag = params.bokehStyle.name
                 val displayName = "PORTRAIT_${stamp}_${styleTag}.jpg"
@@ -324,9 +356,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?: error("Could not create MediaStore entry for portrait JPEG.")
 
                 resolver.openOutputStream(uri)?.use { stream ->
-                    check(rendered.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
-                        "JPEG compression failed."
-                    }
+                    stream.write(jpegBytes)
                     stream.flush()
                 } ?: error("Failed opening MediaStore output stream.")
 
@@ -348,11 +378,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rendered.recycle()
                 }
 
+                val mb = "%.2f MB".format(jpegBytes.size / (1024f * 1024f))
                 withContext(Dispatchers.Main) {
                     _lastThumbnail.value = thumb
                     _portraitExporting.value = false
-                    _portraitReviewMessage.value = "Saved $displayName"
-                    _cameraNotice.value = "Saved $displayName"
+                    _portraitReviewMessage.value = "Saved $displayName ($mb · Q$usedQuality)"
+                    _cameraNotice.value = "Saved $displayName ($mb)"
                 }
             } catch (t: Throwable) {
                 val msg = if (t is OutOfMemoryError) {
@@ -368,26 +399,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun capturePortrait(sourceBitmap: Bitmap?) {
+    fun capturePortrait(useHardware: Boolean, fallbackBitmap: Bitmap?) {
         if (_studioState.value.isProcessing) return
-        if (sourceBitmap == null || sourceBitmap.isRecycled) {
-            _cameraNotice.value = "Camera preview not ready yet."
-            return
-        }
         _studioState.update {
             it.copy(
                 isProcessing = true,
-                processingProgress = 0.25f,
-                processingLabel = "Running DA3-SMALL + ML Kit Portrait…",
+                processingProgress = 0.12f,
+                processingLabel = if (useHardware) {
+                    "Capturing 12 MP RAW Portrait…"
+                } else {
+                    "Running DA3-SMALL + ML Kit Portrait…"
+                },
                 errorBanner = null,
                 statusBanner = null,
             )
         }
+        val currentSettings = settings.value
+        val activeLut = _studioState.value.activeCubeLut
+
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val maps = portraitProcessor.processCapture(sourceBitmap, rotationDegrees = 0)
+                var sourceLabel = "Preview"
+                val captureBitmap: Bitmap = if (useHardware) {
+                    val activeSettings = currentSettings.copy(frameCount = 1, temporalDenoiseEnabled = false)
+                    val rawResult = cameraController.captureSingleRawPhoto(activeSettings)
+                    val rawRendered = rawResult.fold(
+                        onSuccess = { (frame, meta) ->
+                            withContext(Dispatchers.Main) {
+                                _studioState.update {
+                                    it.copy(
+                                        processingProgress = 0.35f,
+                                        processingLabel = "Demosaicing ${frame.width}×${frame.height} RAW…",
+                                    )
+                                }
+                            }
+                            val stacked = RawHdrProcessor.stackBurst(
+                                frames = listOf(frame),
+                                baseMetadata = meta,
+                                settings = activeSettings,
+                            ) { _, _ -> }
+                            val rawBmp = JpegExporter.renderFullResFromBayer(stacked, activeSettings, activeLut)
+                            val (sensorDeg, isFront) = cameraController.getCurrentSensorOrientation()
+                            val oriented = if (sensorDeg != 0 || isFront) {
+                                val mat = android.graphics.Matrix().apply {
+                                    if (sensorDeg != 0) postRotate(sensorDeg.toFloat())
+                                    if (isFront) postScale(-1f, 1f)
+                                }
+                                Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, mat, true).also {
+                                    if (it !== rawBmp) rawBmp.recycle()
+                                }
+                            } else {
+                                rawBmp
+                            }
+                            oriented.also { bmp ->
+                                sourceLabel = "${bmp.width}×${bmp.height} RAW"
+                            }
+                        },
+                        onFailure = { null },
+                    )
+                    rawRendered ?: fallbackBitmap
+                        ?: error("RAW capture failed and no preview frame was available.")
+                } else {
+                    fallbackBitmap ?: error("Camera preview not ready yet.")
+                }
+
+                withContext(Dispatchers.Main) {
+                    _studioState.update {
+                        it.copy(
+                            processingProgress = 0.62f,
+                            processingLabel = "DA3-SMALL + RGB edge refinement…",
+                        )
+                    }
+                }
+
+                val maps = portraitProcessor.processCapture(captureBitmap, rotationDegrees = 0)
                 val modeNote = if (maps.usedDepthModel) "DA3-SMALL + ML Kit" else "ML Kit fallback"
-                val notice = "Portrait ready · $modeNote (${maps.inferenceTimeMs} ms)"
+                val notice = "$sourceLabel · $modeNote (${maps.inferenceTimeMs} ms)"
                 withContext(Dispatchers.Main) {
                     _portraitCaptureResult.value = maps
                     _portraitReviewMessage.value = null
@@ -404,7 +491,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (t: Throwable) {
                 val msg = if (t is OutOfMemoryError) {
-                    "Not enough memory for Portrait depth capture."
+                    "Not enough memory for 12 MP RAW Portrait capture."
                 } else {
                     "Portrait failed: ${t.message ?: t.javaClass.simpleName}"
                 }
@@ -681,7 +768,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 stacked = stacked,
                                 settings = activeSettings,
                                 activeLut = _studioState.value.activeCubeLut,
-                                quality = 100,
+                                quality = 97,
                             )
                             jpgRes.fold(
                                 onSuccess = { j ->
@@ -927,7 +1014,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         stacked = stacked,
                         settings = currentSettings,
                         activeLut = _studioState.value.activeCubeLut,
-                        quality = 100,
+                        quality = 97,
                     )
                     jpgRes.fold(
                         onSuccess = { j ->

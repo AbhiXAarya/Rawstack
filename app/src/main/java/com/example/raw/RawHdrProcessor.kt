@@ -30,7 +30,7 @@ import kotlin.random.Random
  */
 object RawHdrProcessor {
 
-    private fun cfaChannelIndex(x: Int, y: Int, cfaPattern: Int): Int {
+    internal fun cfaChannelIndex(x: Int, y: Int, cfaPattern: Int): Int {
         val phase = ((y and 1) shl 1) or (x and 1)
         return when (cfaPattern) {
             1 -> phase xor 1 // GRBG

@@ -285,7 +285,7 @@ class BokehRenderer(
         GLES30.glUniform1f(uAperture, p.apertureFStop.coerceIn(1.4f, 16.0f))
         GLES30.glUniform2f(uFocusPoint, p.focusX.coerceIn(0f, 1f), p.focusY.coerceIn(0f, 1f))
         GLES30.glUniform1i(uBokehStyle, p.bokehStyle.id)
-        GLES30.glUniform1i(uSampleCount, p.sampleCount.coerceIn(8, 64))
+        GLES30.glUniform1i(uSampleCount, p.sampleCount.coerceIn(8, 96))
         GLES30.glUniform2f(uTexelSize, 1f / imageW.coerceAtLeast(1), 1f / imageH.coerceAtLeast(1))
         GLES30.glUniform1f(uAspectRatio, imgAspect)
         GLES30.glUniform2f(uCropScale, cropX, cropY)
@@ -429,7 +429,7 @@ class BokehRenderer(
 
     companion object {
         const val LIVE_SAMPLE_COUNT = 20
-        const val CAPTURE_SAMPLE_COUNT = 64
+        const val CAPTURE_SAMPLE_COUNT = 96
 
         /**
          * Renders a high-quality 64-tap portrait bokeh frame offscreen on the GPU
@@ -549,21 +549,26 @@ uniform float uAspectRatio;  // image width / height
 
 const float GOLDEN_ANGLE = 2.39996323;
 
+vec3 toLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 toSrgb(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
 // Signed distance to a regular 6-blade aperture hexagon (<= 1.0 inside iris)
 float hexMask(vec2 p) {
     vec2 q = abs(p);
-    // 6-sided regular polygon normal dot products
     float d = max(q.x * 0.8660254 + q.y * 0.5, q.y);
     return smoothstep(1.02, 0.82, d);
 }
 
 // Computes optical Circle-of-Confusion radius in UV Y-space from f-stop (1.4..16)
 float computeMaxRadiusUv(float fStop) {
-    // Inverse aperture scaling: f/1.4 = widest cinematic blur, f/16 = nearly all sharp
     float invF = (1.4 / clamp(fStop, 1.4, 16.0));
-    // Smooth curve keeping f/1.4 lush while f/8-f/16 stays crisp
     float strength = pow(invF, 1.15);
-    return 0.032 * strength;
+    return 0.028 * strength;
 }
 
 void main() {
@@ -572,7 +577,7 @@ void main() {
         return;
     }
 
-    // Raw RGB sample — zero highlight boosting or luminance clamping
+    // Raw RGB sample — zero artificial highlight boosting or luminance clamping
     vec3 sharpRgb = texture(uImageTex, vUv).rgb;
 
     float maxRadius = computeMaxRadiusUv(uAperture);
@@ -583,16 +588,14 @@ void main() {
 
     float maskVal = (uHasMask == 1) ? texture(uMaskTex, vUv).r : 0.0;
 
-    // Hybrid Edge & Hair Fusion:
-    //  mask > 0.85        -> razor-sharp subject (early out for speed!)
-    //  0.15 <= mask<=0.85 -> smooth stray-hair feathering
-    //  mask < 0.15        -> progressive depth-based background blur
-    if (uHasMask == 1 && maskVal > 0.85) {
+    // Smooth RGB-edge-refined subject protection: only skip strictly interior subject pixels
+    // so thin edge/hair/clothing transitions feather seamlessly with zero jagged cutout teeth.
+    if (uHasMask == 1 && maskVal > 0.96) {
         fragColor = vec4(sharpRgb, 1.0);
         return;
     }
 
-    float hairFeather = (uHasMask == 1) ? smoothstep(0.85, 0.15, maskVal) : 1.0;
+    float hairFeather = (uHasMask == 1) ? smoothstep(0.95, 0.12, maskVal) : 1.0;
 
     float depthBlurFactor = 1.0;
     float focusDepth = 1.0;
@@ -600,17 +603,17 @@ void main() {
         float pxDepth = texture(uDepthTex, vUv).r;
         focusDepth = texture(uDepthTex, clamp(uFocusPoint, 0.0, 1.0)).r;
         float dist = abs(pxDepth - focusDepth);
-        // Subtle deadzone around focal plane so subjects stay naturally crisp
-        depthBlurFactor = smoothstep(0.04, 0.42, dist);
+        // Smooth optical depth-of-field falloff (avoids abrupt cardboard-cutout wall)
+        depthBlurFactor = smoothstep(0.03, 0.55, dist);
     }
 
-    float coc = maxRadius * hairFeather * depthBlurFactor;
-    if (coc < 0.0006) {
+    float coc = maxRadius * mix(0.35, 1.0, hairFeather) * depthBlurFactor;
+    if (coc < 0.0005 || hairFeather <= 0.001) {
         fragColor = vec4(sharpRgb, 1.0);
         return;
     }
 
-    int samples = clamp(uSampleCount, 8, 64);
+    int samples = clamp(uSampleCount, 8, 96);
     float invSamples = 1.0 / float(samples);
 
     // Frame-center vector for ZEISS Biotar tangential swirl & cat's-eye vignetting
@@ -619,10 +622,12 @@ void main() {
     vec2 radialDir = (length(fromCenter) > 0.001) ? normalize(fromCenter) : vec2(1.0, 0.0);
     vec2 tangentDir = vec2(-radialDir.y, radialDir.x);
 
-    vec3 accumRgb = sharpRgb * 0.5;
-    float totalWeight = 0.5;
+    vec3 sharpLin = toLinear(sharpRgb);
+    float centerWeight = (maskVal < 0.25) ? 0.35 : 0.75;
+    vec3 accumLin = sharpLin * centerWeight;
+    float totalWeight = centerWeight;
 
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 96; i++) {
         if (i >= samples) break;
 
         float t = (float(i) + 0.5) * invSamples;
@@ -635,63 +640,68 @@ void main() {
 
         if (uBokehStyle == 0) {
             // 0: Circle — uniform circular disc with soft optical edge falloff
-            kernelWeight = smoothstep(1.02, 0.72, r);
+            kernelWeight = smoothstep(1.02, 0.68, r);
         } else if (uBokehStyle == 1) {
-            // 1: Biotar — tangential swirl + radial cat's-eye compression scaled by center distance
-            float radComp = mix(1.0, 0.42, edgeDist * edgeDist);
-            float tangStretch = mix(1.0, 1.38, edgeDist);
+            // 1: Biotar — creamy tangential swirl + cat's-eye compression scaled by center distance
+            float radComp = mix(1.0, 0.48, edgeDist * edgeDist);
+            float tangStretch = mix(1.0, 1.32, edgeDist);
             float projR = dot(unit, radialDir);
             float projT = dot(unit, tangentDir);
-            // Swirl twist slightly rotates disc tangentially with frame radius
-            float swirlAngle = edgeDist * 0.48 * (projR * 0.5);
+            float swirlAngle = edgeDist * 0.40 * (projR * 0.5);
             float cs = cos(swirlAngle);
             float sn = sin(swirlAngle);
             vec2 twisted = radialDir * (projR * radComp) + tangentDir * (projT * tangStretch);
             shaped = mat2(cs, -sn, sn, cs) * twisted;
 
-            // Optical cat's-eye vignetting mask (clips off-axis edge lobes softly)
             float catEye = length(vec2(projR / radComp, projT / tangStretch));
-            kernelWeight = smoothstep(1.18, 0.65, catEye);
+            kernelWeight = smoothstep(1.16, 0.62, catEye);
         } else if (uBokehStyle == 2) {
             // 2: Anamorphic — vertical 2:1 oval sampling kernel for cinematic bokeh
             shaped = vec2(unit.x * 0.52, unit.y * 1.04);
-            kernelWeight = smoothstep(1.02, 0.70, r);
+            kernelWeight = smoothstep(1.02, 0.66, r);
         } else {
             // 3: Hexagon — 6-sided regular polygon mimicking a 6-blade iris
             kernelWeight = hexMask(unit);
             if (kernelWeight <= 0.001) continue;
         }
 
-        // Aspect-ratio correction keeps circles/ovals/hexagons geometrically true
         vec2 offsetUv = vec2(shaped.x / max(uAspectRatio, 0.1), shaped.y) * coc;
         vec2 sampleUv = clamp(vUv + offsetUv, vec2(0.0), vec2(1.0));
 
-        // Prevent sharp foreground subject color bleeding into blurred background halos
+        vec3 sRgb = texture(uImageTex, sampleUv).rgb;
         float sMask = (uHasMask == 1) ? texture(uMaskTex, sampleUv).r : 0.0;
-        float bgKeep = (uHasMask == 1 && maskVal < 0.35) ? smoothstep(0.92, 0.45, sMask) : 1.0;
+
+        // Prevent sharp foreground subject color from bleeding outward into background halos
+        float bgKeep = 1.0;
+        if (uHasMask == 1 && maskVal < 0.45) {
+            bgKeep = smoothstep(0.88, 0.32, sMask);
+            // Soft RGB-similarity guard along clothing/foliage rims stops halo ghosting
+            float rgbDist = length(sRgb - sharpRgb);
+            bgKeep *= mix(1.0, 0.55, smoothstep(0.28, 0.65, rgbDist) * sMask);
+        }
 
         // Depth-aware bilateral rejection when full DA3-SMALL depth map is present
         float depthWeight = 1.0;
         if (uLiveMaskOnly == 0 && uHasDepth == 1) {
             float sDepth = texture(uDepthTex, sampleUv).r;
-            // Reject closer sharp foreground occluders from spilling onto distant background
-            float closerThanFocus = smoothstep(0.18, 0.0, (sDepth - focusDepth) - 0.06);
-            if (maskVal < 0.25) {
-                depthWeight = mix(0.25, 1.0, closerThanFocus);
+            float closerThanFocus = smoothstep(0.18, 0.0, (sDepth - focusDepth) - 0.05);
+            if (maskVal < 0.30) {
+                depthWeight = mix(0.20, 1.0, closerThanFocus);
             }
         }
 
         float w = kernelWeight * bgKeep * depthWeight;
         if (w > 0.0001) {
-            accumRgb += texture(uImageTex, sampleUv).rgb * w;
+            accumLin += toLinear(sRgb) * w;
             totalWeight += w;
         }
     }
 
-    vec3 blurredRgb = accumRgb / max(totalWeight, 0.0001);
+    vec3 blurredRgb = toSrgb(accumLin / max(totalWeight, 0.0001));
 
-    // Final hair-edge blend guarantees silky transition with untouched subject exposure
-    vec3 finalRgb = mix(sharpRgb, blurredRgb, clamp(hairFeather * depthBlurFactor * 1.15, 0.0, 1.0));
+    // Seamless transition preserving untouched subject exposure & hair detail
+    float blend = clamp(hairFeather * depthBlurFactor, 0.0, 1.0);
+    vec3 finalRgb = mix(sharpRgb, blurredRgb, blend);
     fragColor = vec4(finalRgb, 1.0);
 }
 """

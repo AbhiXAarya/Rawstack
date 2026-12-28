@@ -147,6 +147,9 @@ class Camera2RawController(private val context: Context) {
     @Volatile
     private var sensorOrientationDeg: Int = 90
 
+    fun getCurrentSensorOrientation(): Pair<Int, Boolean> =
+        sensorOrientationDeg to (lensFacing == CameraCharacteristics.LENS_FACING_FRONT)
+
     private fun ensureThread(): Handler? = synchronized(stateLock) {
         if (bgThread == null || bgThread?.isAlive != true) {
             runCatching {

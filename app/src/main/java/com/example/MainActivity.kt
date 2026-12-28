@@ -162,7 +162,7 @@ class MainActivity : ComponentActivity() {
                         onChangePortraitAperture = { viewModel.setPortraitAperture(it) },
                         onSelectPortraitBokehStyle = { viewModel.setPortraitBokehStyle(it) },
                         onSetPortraitFocusPoint = { nx, ny -> viewModel.setPortraitFocusPoint(nx, ny) },
-                        onShutterPortrait = { bmp -> viewModel.capturePortrait(bmp) },
+                        onShutterPortrait = { useHw, bmp -> viewModel.capturePortrait(useHw, bmp) },
                     )
 
                     AppScreen.STUDIO -> PreviewStudioScreen(

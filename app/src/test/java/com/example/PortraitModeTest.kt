@@ -54,7 +54,7 @@ class PortraitModeTest {
     @Test
     fun bokehSampleCountsAndDefaultSettingsAreValid() {
         assertEquals(20, BokehRenderer.LIVE_SAMPLE_COUNT)
-        assertEquals(64, BokehRenderer.CAPTURE_SAMPLE_COUNT)
+        assertEquals(96, BokehRenderer.CAPTURE_SAMPLE_COUNT)
         val defaults = SensorSettings()
         assertEquals(2.8f, defaults.portraitApertureFStop, 1e-5f)
         assertEquals(BokehStyle.CIRCLE, defaults.portraitBokehStyle)
