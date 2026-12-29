@@ -80,6 +80,7 @@ class SensorSettingsRepository(private val context: Context) {
         val NIGHT_MODE_ENABLED = booleanPreferencesKey("night_mode_enabled")
         val NIGHT_MODEL_NAME = stringPreferencesKey("night_model_name")
         val NIGHT_MODEL_SIZE = longPreferencesKey("night_model_size_bytes")
+        val SPEKTRA_ENABLED = booleanPreferencesKey("spektra_enabled")
         val SPEKTRA_FILM_LOOK = stringPreferencesKey("spektra_film_look")
         val SPEKTRA_LOOK_STRENGTH = floatPreferencesKey("spektra_look_strength")
         val SPEKTRA_GRAIN_INTENSITY = floatPreferencesKey("spektra_grain_intensity")
@@ -194,6 +195,16 @@ class SensorSettingsRepository(private val context: Context) {
                 spektraHalationScale = (prefs[Keys.SPEKTRA_HALATION_SCALE] ?: 1.2f).coerceIn(0.5f, 2.5f),
                 spektraGlimmerglass = (prefs[Keys.SPEKTRA_GLIMMERGLASS] ?: 0f).coerceIn(0f, 1f),
                 spektraMist = (prefs[Keys.SPEKTRA_MIST] ?: 0f).coerceIn(0f, 1f),
+                spektraEnabled = prefs[Keys.SPEKTRA_ENABLED] ?: run {
+                    val savedLook = runCatching {
+                        SpektraFilmLook.valueOf(prefs[Keys.SPEKTRA_FILM_LOOK] ?: SpektraFilmLook.NONE.name)
+                    }.getOrDefault(SpektraFilmLook.NONE)
+                    (savedLook != SpektraFilmLook.NONE && (prefs[Keys.SPEKTRA_LOOK_STRENGTH] ?: 0.85f) > 0.001f) ||
+                        (prefs[Keys.SPEKTRA_GRAIN_INTENSITY] ?: 0f) > 0.001f ||
+                        (prefs[Keys.SPEKTRA_HALATION_INTENSITY] ?: 0f) > 0.001f ||
+                        (prefs[Keys.SPEKTRA_GLIMMERGLASS] ?: 0f) > 0.001f ||
+                        (prefs[Keys.SPEKTRA_MIST] ?: 0f) > 0.001f
+                },
             )
         }
 
@@ -386,6 +397,10 @@ class SensorSettingsRepository(private val context: Context) {
         prefs[Keys.NIGHT_MODEL_SIZE] = sizeBytes.coerceAtLeast(0L)
     }
 
+    suspend fun updateSpektraEnabled(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.SPEKTRA_ENABLED] = enabled
+    }
+
     suspend fun updateSpektraLook(look: SpektraFilmLook, strength: Float) = edit { prefs ->
         prefs[Keys.SPEKTRA_FILM_LOOK] = look.name
         prefs[Keys.SPEKTRA_LOOK_STRENGTH] = strength.coerceIn(0f, 1f)
@@ -408,6 +423,7 @@ class SensorSettingsRepository(private val context: Context) {
     }
 
     suspend fun resetSpektra() = edit { prefs ->
+        prefs[Keys.SPEKTRA_ENABLED] = false
         prefs[Keys.SPEKTRA_FILM_LOOK] = SpektraFilmLook.NONE.name
         prefs[Keys.SPEKTRA_LOOK_STRENGTH] = 0.85f
         prefs[Keys.SPEKTRA_GRAIN_INTENSITY] = 0f

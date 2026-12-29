@@ -179,6 +179,7 @@ class MainActivity : ComponentActivity() {
                         onDownloadNightModel = { viewModel.downloadNightModel() },
                         onCancelNightDownload = { viewModel.cancelNightDownload() },
                         onImportNightModel = { nightModelPicker.launch(arrayOf("*/*")) },
+                        onToggleSpektra = { viewModel.setSpektraEnabled(it) },
                         onUpdateSpektraLook = { look, s -> viewModel.updateSpektraLook(look, s) },
                         onUpdateSpektraGrain = { i, s, sz -> viewModel.updateSpektraGrain(i, s, sz) },
                         onUpdateSpektraHalation = { i, sc -> viewModel.updateSpektraHalation(i, sc) },

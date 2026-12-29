@@ -419,6 +419,7 @@ data class SensorSettings(
     val nightModelName: String = "",
     val nightModelSizeBytes: Long = 0L,
     // Lightweight Spektra film emulation (Photo mode — JPEG + live GPU preview; DNG stays untouched)
+    val spektraEnabled: Boolean = false,
     val spektraFilmLook: SpektraFilmLook = SpektraFilmLook.NONE,
     val spektraLookStrength: Float = 0.85f,    // 0.0 .. 1.0
     val spektraGrainIntensity: Float = 0f,     // 0.0 .. 1.0

@@ -41,11 +41,7 @@ object RawThumbnailGenerator {
                 val b = max(0f, rgb[idx + 2])
 
                 val (mr, mg, mb) = when (toneMapper) {
-                    ToneMapperMode.ACES_FILMIC -> Triple(
-                        acesScalar(r),
-                        acesScalar(g),
-                        acesScalar(b),
-                    )
+                    ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(r, g, b)
                     ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(r, g, b, punchy = true)
                     else -> ColorScience.agxToneMapRgb(r, g, b, punchy = false)
                 }
@@ -122,7 +118,7 @@ object RawThumbnailGenerator {
                 val lg = max(0f, lg0 * postRawGain)
                 val lb = max(0f, lb0 * postRawGain)
                 val (mr, mg, mb) = when (toneMapper) {
-                    ToneMapperMode.ACES_FILMIC -> Triple(acesScalar(lr), acesScalar(lg), acesScalar(lb))
+                    ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(lr, lg, lb)
                     ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(lr, lg, lb, punchy = true)
                     else -> ColorScience.agxToneMapRgb(lr, lg, lb, punchy = false)
                 }
@@ -136,12 +132,6 @@ object RawThumbnailGenerator {
         val bmp = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
         bmp.setPixels(out, 0, outSize, 0, 0, outSize, outSize)
         return bmp
-    }
-
-    private fun acesScalar(x: Float): Float {
-        val a = x * (x + 0.0245786f) - 0.000090537f
-        val b = x * (0.983729f * x + 0.4329510f) + 0.238081f
-        return (a / max(0.0001f, b)).coerceIn(0f, 1f)
     }
 
     private fun linearToSrgb(c: Float): Float {

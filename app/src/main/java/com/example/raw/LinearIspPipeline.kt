@@ -556,9 +556,15 @@ object LinearIspPipeline {
                         val tmR: Float; val tmG: Float; val tmB: Float
                         when (toneMode) {
                             ToneMapperMode.ACES_FILMIC -> {
-                                tmR = ((lr * (lr + 0.0245786f) - 0.000090537f) / max(0.0001f, lr * (0.983729f * lr + 0.4329510f) + 0.238081f)).coerceIn(0f, 1f)
-                                tmG = ((lg * (lg + 0.0245786f) - 0.000090537f) / max(0.0001f, lg * (0.983729f * lg + 0.4329510f) + 0.238081f)).coerceIn(0f, 1f)
-                                tmB = ((lb * (lb + 0.0245786f) - 0.000090537f) / max(0.0001f, lb * (0.983729f * lb + 0.4329510f) + 0.238081f)).coerceIn(0f, 1f)
+                                val xr = 0.59719f * lr + 0.35458f * lg + 0.04823f * lb
+                                val xg = 0.07600f * lr + 0.90834f * lg + 0.01566f * lb
+                                val xb = 0.02840f * lr + 0.13383f * lg + 0.83777f * lb
+                                val qr = (xr * (xr + 0.0245786f) - 0.000090537f) / max(0.0001f, xr * (0.983729f * xr + 0.4329510f) + 0.238081f)
+                                val qg = (xg * (xg + 0.0245786f) - 0.000090537f) / max(0.0001f, xg * (0.983729f * xg + 0.4329510f) + 0.238081f)
+                                val qb = (xb * (xb + 0.0245786f) - 0.000090537f) / max(0.0001f, xb * (0.983729f * xb + 0.4329510f) + 0.238081f)
+                                tmR = (1.60475f * qr - 0.53108f * qg - 0.07367f * qb).coerceIn(0f, 1f)
+                                tmG = (-0.10208f * qr + 1.10813f * qg - 0.00605f * qb).coerceIn(0f, 1f)
+                                tmB = (-0.00327f * qr - 0.07276f * qg + 1.07602f * qb).coerceIn(0f, 1f)
                             }
                             ToneMapperMode.LINEAR -> {
                                 tmR = lr.coerceIn(0f, 1f); tmG = lg.coerceIn(0f, 1f); tmB = lb.coerceIn(0f, 1f)
@@ -719,9 +725,15 @@ object LinearIspPipeline {
             val tmB: Float
             when (toneMode) {
                 ToneMapperMode.ACES_FILMIC -> {
-                    tmR = ((lr * (lr + 0.0245786f) - 0.000090537f) / max(0.0001f, lr * (0.983729f * lr + 0.4329510f) + 0.238081f)).coerceIn(0f, 1f)
-                    tmG = ((lg * (lg + 0.0245786f) - 0.000090537f) / max(0.0001f, lg * (0.983729f * lg + 0.4329510f) + 0.238081f)).coerceIn(0f, 1f)
-                    tmB = ((lb * (lb + 0.0245786f) - 0.000090537f) / max(0.0001f, lb * (0.983729f * lb + 0.4329510f) + 0.238081f)).coerceIn(0f, 1f)
+                    val xr = 0.59719f * lr + 0.35458f * lg + 0.04823f * lb
+                    val xg = 0.07600f * lr + 0.90834f * lg + 0.01566f * lb
+                    val xb = 0.02840f * lr + 0.13383f * lg + 0.83777f * lb
+                    val qr = (xr * (xr + 0.0245786f) - 0.000090537f) / max(0.0001f, xr * (0.983729f * xr + 0.4329510f) + 0.238081f)
+                    val qg = (xg * (xg + 0.0245786f) - 0.000090537f) / max(0.0001f, xg * (0.983729f * xg + 0.4329510f) + 0.238081f)
+                    val qb = (xb * (xb + 0.0245786f) - 0.000090537f) / max(0.0001f, xb * (0.983729f * xb + 0.4329510f) + 0.238081f)
+                    tmR = (1.60475f * qr - 0.53108f * qg - 0.07367f * qb).coerceIn(0f, 1f)
+                    tmG = (-0.10208f * qr + 1.10813f * qg - 0.00605f * qb).coerceIn(0f, 1f)
+                    tmB = (-0.00327f * qr - 0.07276f * qg + 1.07602f * qb).coerceIn(0f, 1f)
                 }
                 ToneMapperMode.LINEAR -> {
                     tmR = lr.coerceIn(0f, 1f)

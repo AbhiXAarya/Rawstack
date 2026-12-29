@@ -199,6 +199,7 @@ fun ViewfinderScreen(
     onDownloadNightModel: () -> Unit,
     onCancelNightDownload: () -> Unit,
     onImportNightModel: () -> Unit,
+    onToggleSpektra: (Boolean) -> Unit,
     onUpdateSpektraLook: (look: SpektraFilmLook, strength: Float) -> Unit,
     onUpdateSpektraGrain: (intensity: Float, saturation: Float, size: Float) -> Unit,
     onUpdateSpektraHalation: (intensity: Float, scatterScale: Float) -> Unit,
@@ -435,6 +436,7 @@ fun ViewfinderScreen(
         settings.focusPeakingEnabled,
         settings.lookContrast,
         settings.lookSaturation,
+        settings.spektraEnabled,
         settings.spektraFilmLook,
         settings.spektraLookStrength,
         settings.spektraGrainIntensity,
@@ -449,6 +451,7 @@ fun ViewfinderScreen(
         splitCompareActive,
         splitRatio,
     ) {
+        val spOn = settings.spektraEnabled
         LiveRawPreviewParams(
             toneMapperId = settings.toneMapper.id,
             lutStrength = settings.lutStrength,
@@ -463,16 +466,16 @@ fun ViewfinderScreen(
             splitRatio = if (splitCompareActive && !holdingBypass) splitRatio else 0f,
             lookContrast = settings.lookContrast,
             lookSaturation = settings.lookSaturation,
-            spektraLookId = settings.spektraFilmLook.id,
-            spektraLookStrength = settings.spektraLookStrength,
+            spektraLookId = if (spOn) settings.spektraFilmLook.id else 0,
+            spektraLookStrength = if (spOn) settings.spektraLookStrength else 0f,
             spektraBypassLut = SpektraEffectsProcessor.shouldBypassCubeLut(settings),
-            spektraGrainIntensity = settings.spektraGrainIntensity,
+            spektraGrainIntensity = if (spOn) settings.spektraGrainIntensity else 0f,
             spektraGrainSaturation = settings.spektraGrainSaturation,
             spektraGrainSize = settings.spektraGrainSize,
-            spektraHalationIntensity = settings.spektraHalationIntensity,
+            spektraHalationIntensity = if (spOn) settings.spektraHalationIntensity else 0f,
             spektraHalationScale = settings.spektraHalationScale,
-            spektraGlimmerglass = settings.spektraGlimmerglass,
-            spektraMist = settings.spektraMist,
+            spektraGlimmerglass = if (spOn) settings.spektraGlimmerglass else 0f,
+            spektraMist = if (spOn) settings.spektraMist else 0f,
         )
     }
 
@@ -1112,6 +1115,7 @@ fun ViewfinderScreen(
                     CameraTopPanel.SPEKTRA -> SpektraPanelOverlay(
                         settings = settings,
                         gpuPreviewEnabled = settings.gpuPreviewEnabled,
+                        onToggleEnabled = onToggleSpektra,
                         onUpdateLook = onUpdateSpektraLook,
                         onUpdateGrain = onUpdateSpektraGrain,
                         onUpdateHalation = onUpdateSpektraHalation,

@@ -47,17 +47,41 @@ object Lj92Codec {
         return table
     }
 
+    private const val FAST_DIFF_HALF = 2048
+    private const val FAST_DIFF_SIZE = FAST_DIFF_HALF * 2
+    private val FAST_COMBINED_BITS = IntArray(FAST_DIFF_SIZE)
+    private val FAST_COMBINED_LEN = ByteArray(FAST_DIFF_SIZE)
+
+    init {
+        for (idx in 0 until FAST_DIFF_SIZE) {
+            val diff = idx - FAST_DIFF_HALF
+            val cat = if (diff == 0) 0 else {
+                val mag = if (diff < 0) -diff else diff
+                32 - Integer.numberOfLeadingZeros(mag)
+            }
+            val hCode = ENC_CODE[cat]
+            val hLen = ENC_LEN[cat]
+            if (cat == 0) {
+                FAST_COMBINED_BITS[idx] = hCode
+                FAST_COMBINED_LEN[idx] = hLen.toByte()
+            } else {
+                val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                FAST_COMBINED_BITS[idx] = (hCode shl cat) or encBits
+                FAST_COMBINED_LEN[idx] = (hLen + cat).toByte()
+            }
+        }
+    }
+
     /**
-     * Unsynchronized growable byte buffer bit-writer.
-     * Eliminates millions of synchronized ByteArrayOutputStream.write() calls per photo.
+     * Unsynchronized growable byte buffer bit-writer with row-level capacity reservation.
      */
     private class BitWriter(initialCapacity: Int) {
-        private var data = ByteArray(initialCapacity.coerceAtLeast(1024))
-        private var size = 0
-        private var bitBuf = 0L
-        private var bitCount = 0
+        var data = ByteArray(initialCapacity.coerceAtLeast(1024))
+        var size = 0
+        var bitBuf = 0L
+        var bitCount = 0
 
-        private fun ensureCap(extra: Int) {
+        fun ensureCap(extra: Int) {
             val need = size.toLong() + extra.toLong()
             if (need > data.size.toLong()) {
                 var newCap = data.size.toLong() shl 1
@@ -145,8 +169,10 @@ object Lj92Codec {
         val maxVal = (1 shl bitDepth) - 1
         val encCode = ENC_CODE
         val encLen = ENC_LEN
-        val initCap = ((width.toLong() * height.toLong()) / 2L)
-            .coerceIn(1024L, 24L * 1024L * 1024L)
+        val fastBits = FAST_COMBINED_BITS
+        val fastLen = FAST_COMBINED_LEN
+        val initCap = ((width.toLong() * height.toLong()) * 7L / 10L)
+            .coerceIn(1024L, 32L * 1024L * 1024L)
             .toInt()
         val bw = BitWriter(initCap)
 
@@ -185,53 +211,160 @@ object Lj92Codec {
         bw.writeByteRaw(0x00) // Se = 0
         bw.writeByteRaw(0x00) // Ah=0, Al=0
 
-        for (y in 0 until height) {
-            val rowOff = y * width
-            val prevRowOff = (y - 1) * width
-            for (x in 0 until compWidth) {
-                val baseCol = x shl 1
-                var colIdx = baseCol
-                // Component 0 (even column)
-                var rawS = bayerPixels[rowOff + colIdx].toInt() and 0xFFFF
-                var sample = if (rawS > maxVal) maxVal else rawS
-                var pred = if (x == 0) {
-                    if (y == 0) initialPred else {
-                        val pv = bayerPixels[prevRowOff + colIdx].toInt() and 0xFFFF
-                        if (pv > maxVal) maxVal else pv
-                    }
-                } else {
-                    val pv = bayerPixels[rowOff + colIdx - 2].toInt() and 0xFFFF
-                    if (pv > maxVal) maxVal else pv
-                }
-                var diff = (sample - pred).toShort().toInt()
-                var cat = categoryOf(diff)
-                bw.writeBits(encCode[cat], encLen[cat])
-                if (cat in 1..15) {
-                    val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
-                    bw.writeBits(encBits, cat)
-                }
+        // Worst-case bytes per row (after 0xFF byte stuffing): ~8 bytes/sample
+        val maxRowBytes = width * 8 + 16
+        val noClamp = bitDepth == 16
 
-                // Component 1 (odd column)
-                colIdx = baseCol + 1
-                rawS = bayerPixels[rowOff + colIdx].toInt() and 0xFFFF
-                sample = if (rawS > maxVal) maxVal else rawS
-                pred = if (x == 0) {
-                    if (y == 0) initialPred else {
-                        val pv = bayerPixels[prevRowOff + colIdx].toInt() and 0xFFFF
-                        if (pv > maxVal) maxVal else pv
-                    }
+        for (y in 0 until height) {
+            bw.ensureCap(maxRowBytes)
+            val d = bw.data
+            var s = bw.size
+            var bb = bw.bitBuf
+            var bc = bw.bitCount
+
+            val rowOff = y * width
+            val prevRowOff = rowOff - width
+
+            // Peel x == 0 (first pair of even/odd columns uses vertical predictor)
+            var r0 = bayerPixels[rowOff].toInt() and 0xFFFF
+            if (!noClamp && r0 > maxVal) r0 = maxVal
+            var r1 = bayerPixels[rowOff + 1].toInt() and 0xFFFF
+            if (!noClamp && r1 > maxVal) r1 = maxVal
+
+            var p0: Int
+            var p1: Int
+            if (y == 0) {
+                p0 = initialPred
+                p1 = initialPred
+            } else {
+                p0 = bayerPixels[prevRowOff].toInt() and 0xFFFF
+                if (!noClamp && p0 > maxVal) p0 = maxVal
+                p1 = bayerPixels[prevRowOff + 1].toInt() and 0xFFFF
+                if (!noClamp && p1 > maxVal) p1 = maxVal
+            }
+
+            // Emit sample 0
+            run {
+                val diff = (r0 - p0).toShort().toInt()
+                val fIdx = diff + FAST_DIFF_HALF
+                if (fIdx in 0 until FAST_DIFF_SIZE) {
+                    val len = fastLen[fIdx].toInt()
+                    bb = (bb shl len) or (fastBits[fIdx].toLong() and ((1L shl len) - 1L))
+                    bc += len
                 } else {
-                    val pv = bayerPixels[rowOff + colIdx - 2].toInt() and 0xFFFF
-                    if (pv > maxVal) maxVal else pv
+                    val cat = categoryOf(diff)
+                    val hLen = encLen[cat]
+                    bb = (bb shl hLen) or (encCode[cat].toLong() and ((1L shl hLen) - 1L))
+                    bc += hLen
+                    if (cat in 1..15) {
+                        val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                        bb = (bb shl cat) or (encBits.toLong() and ((1L shl cat) - 1L))
+                        bc += cat
+                    }
                 }
-                diff = (sample - pred).toShort().toInt()
-                cat = categoryOf(diff)
-                bw.writeBits(encCode[cat], encLen[cat])
-                if (cat in 1..15) {
-                    val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
-                    bw.writeBits(encBits, cat)
+                while (bc >= 8) {
+                    bc -= 8
+                    val bOut = ((bb ushr bc) and 0xFFL).toInt()
+                    d[s++] = bOut.toByte()
+                    if (bOut == 0xFF) d[s++] = 0
                 }
             }
+
+            // Emit sample 1
+            run {
+                val diff = (r1 - p1).toShort().toInt()
+                val fIdx = diff + FAST_DIFF_HALF
+                if (fIdx in 0 until FAST_DIFF_SIZE) {
+                    val len = fastLen[fIdx].toInt()
+                    bb = (bb shl len) or (fastBits[fIdx].toLong() and ((1L shl len) - 1L))
+                    bc += len
+                } else {
+                    val cat = categoryOf(diff)
+                    val hLen = encLen[cat]
+                    bb = (bb shl hLen) or (encCode[cat].toLong() and ((1L shl hLen) - 1L))
+                    bc += hLen
+                    if (cat in 1..15) {
+                        val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                        bb = (bb shl cat) or (encBits.toLong() and ((1L shl cat) - 1L))
+                        bc += cat
+                    }
+                }
+                while (bc >= 8) {
+                    bc -= 8
+                    val bOut = ((bb ushr bc) and 0xFFL).toInt()
+                    d[s++] = bOut.toByte()
+                    if (bOut == 0xFF) d[s++] = 0
+                }
+            }
+
+            // Hot branch-minimal loop for x = 1 until compWidth (even/odd planes interleaved)
+            var prevEven = r0
+            var prevOdd = r1
+            var col = rowOff + 2
+            val rowEnd = rowOff + width
+            while (col < rowEnd) {
+                var s0 = bayerPixels[col].toInt() and 0xFFFF
+                if (!noClamp && s0 > maxVal) s0 = maxVal
+                val d0 = s0 - prevEven
+                prevEven = s0
+                val fi0 = d0 + FAST_DIFF_HALF
+                if (fi0 >= 0 && fi0 < FAST_DIFF_SIZE) {
+                    val len = fastLen[fi0].toInt()
+                    bb = (bb shl len) or (fastBits[fi0].toLong() and ((1L shl len) - 1L))
+                    bc += len
+                } else {
+                    val diff = d0.toShort().toInt()
+                    val cat = categoryOf(diff)
+                    val hLen = encLen[cat]
+                    bb = (bb shl hLen) or (encCode[cat].toLong() and ((1L shl hLen) - 1L))
+                    bc += hLen
+                    if (cat in 1..15) {
+                        val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                        bb = (bb shl cat) or (encBits.toLong() and ((1L shl cat) - 1L))
+                        bc += cat
+                    }
+                }
+                while (bc >= 8) {
+                    bc -= 8
+                    val bOut = ((bb ushr bc) and 0xFFL).toInt()
+                    d[s++] = bOut.toByte()
+                    if (bOut == 0xFF) d[s++] = 0
+                }
+
+                var s1 = bayerPixels[col + 1].toInt() and 0xFFFF
+                if (!noClamp && s1 > maxVal) s1 = maxVal
+                val d1 = s1 - prevOdd
+                prevOdd = s1
+                val fi1 = d1 + FAST_DIFF_HALF
+                if (fi1 >= 0 && fi1 < FAST_DIFF_SIZE) {
+                    val len = fastLen[fi1].toInt()
+                    bb = (bb shl len) or (fastBits[fi1].toLong() and ((1L shl len) - 1L))
+                    bc += len
+                } else {
+                    val diff = d1.toShort().toInt()
+                    val cat = categoryOf(diff)
+                    val hLen = encLen[cat]
+                    bb = (bb shl hLen) or (encCode[cat].toLong() and ((1L shl hLen) - 1L))
+                    bc += hLen
+                    if (cat in 1..15) {
+                        val encBits = if (diff > 0) diff else diff + ((1 shl cat) - 1)
+                        bb = (bb shl cat) or (encBits.toLong() and ((1L shl cat) - 1L))
+                        bc += cat
+                    }
+                }
+                while (bc >= 8) {
+                    bc -= 8
+                    val bOut = ((bb ushr bc) and 0xFFL).toInt()
+                    d[s++] = bOut.toByte()
+                    if (bOut == 0xFF) d[s++] = 0
+                }
+
+                col += 2
+            }
+
+            bw.size = s
+            bw.bitBuf = bb
+            bw.bitCount = bc
         }
 
         bw.flushWithOnes()

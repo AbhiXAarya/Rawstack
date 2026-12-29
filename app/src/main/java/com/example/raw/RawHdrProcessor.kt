@@ -148,6 +148,8 @@ object RawHdrProcessor {
             val refQuadLuma = ProNoiseEngine.buildBayerQuadLuma(refLinear, fullW, fullH)
             val lumaW = subW
             val lumaH = subH
+            val refPyramid = ProNoiseEngine.buildRefPyramid(refQuadLuma, lumaW, lumaH)
+            val wienerScratch = ProNoiseEngine.WienerScratch(subW * subH)
 
             // Only allocate highlight-rescue full-res arrays when frames actually have different exposures!
             val hasExposureBracket = frames.any { f ->
@@ -158,7 +160,7 @@ object RawHdrProcessor {
             val accumDelta = FloatArray(totalPx)
             val accumHighlightSum: FloatArray? = if (hasExposureBracket) FloatArray(totalPx) else null
             val accumHighlightW: FloatArray? = if (hasExposureBracket) FloatArray(totalPx) else null
-            val motionSub = ByteArray(subW * subH) { 255.toByte() }
+            val motionSub: ByteArray? = if (buildPreviewRgb) ByteArray(subW * subH) { 255.toByte() } else null
 
             var curLinBuf: FloatArray? = null
             var mergedCount = 1
@@ -182,6 +184,7 @@ object RawHdrProcessor {
                     lumaH = lumaH,
                     evScale = evScale,
                     noiseModel = activeNoiseModel,
+                    refPyramid = refPyramid,
                 )
 
                 ProNoiseEngine.accumulateFrameWienerDct(
@@ -198,6 +201,7 @@ object RawHdrProcessor {
                     accumHighlightSum = accumHighlightSum,
                     accumHighlightW = accumHighlightW,
                     minMotionSub = motionSub,
+                    scratch = wienerScratch,
                 )
                 mergedCount++
             }
@@ -237,10 +241,14 @@ object RawHdrProcessor {
             minMotionSub = motionSub
 
             var stSubCount = 0
-            for (i in motionSub.indices) {
-                if ((motionSub[i].toInt() and 0xFF) >= 115) stSubCount++
+            if (motionSub != null) {
+                for (i in motionSub.indices) {
+                    if ((motionSub[i].toInt() and 0xFF) >= 115) stSubCount++
+                }
+                staticCount = (stSubCount.toLong() * totalPx / motionSub.size.coerceAtLeast(1)).toInt()
+            } else {
+                staticCount = totalPx
             }
-            staticCount = (stSubCount.toLong() * totalPx / motionSub.size.coerceAtLeast(1)).toInt()
         } else {
             mergedBayer = refLinear
             minMotionSub = null
@@ -537,34 +545,77 @@ object RawHdrProcessor {
         val buf = frame.buffer
         val stride = frame.rowStrideBytes
         val bufSize = buf.size
+        val packed12 = frame.isPackedRaw12
+        val invDenom = FloatArray(4) { i -> 1f / max(1f, whiteLevel - blackLevel[i]) }
+        val bl0 = blackLevel[0]; val bl1 = blackLevel[1]; val bl2 = blackLevel[2]; val bl3 = blackLevel[3]
+        val d0 = invDenom[0]; val d1 = invDenom[1]; val d2 = invDenom[2]; val d3 = invDenom[3]
+        val evenW = outW and -2
 
         ParallelExec.parallelRows(outH) { yStart, yEnd ->
             for (y in yStart until yEnd) {
                 val srcY = cropTop + y
                 val rowOff = srcY * stride
                 val dstRow = y * outW
-                for (x in 0 until outW) {
-                    val srcX = cropLeft + x
-                    val rawDn = if (frame.isPackedRaw12) {
-                        val bIdx = rowOff + (srcX / 2) * 3
+                val c0 = cfaChannelIndex(0, y, cfaPattern)
+                val c1 = cfaChannelIndex(1, y, cfaPattern)
+                val rowBl0 = when (c0) { 0 -> bl0; 1 -> bl1; 2 -> bl2; else -> bl3 }
+                val rowBl1 = when (c1) { 0 -> bl0; 1 -> bl1; 2 -> bl2; else -> bl3 }
+                val rowInv0 = when (c0) { 0 -> d0; 1 -> d1; 2 -> d2; else -> d3 }
+                val rowInv1 = when (c1) { 0 -> d0; 1 -> d1; 2 -> d2; else -> d3 }
+
+                if (packed12) {
+                    var x = 0
+                    while (x < evenW) {
+                        val bIdx = rowOff + ((cropLeft + x) ushr 1) * 3
                         if (bIdx + 2 < bufSize) {
                             val b0 = buf[bIdx].toInt() and 0xFF
                             val b1 = buf[bIdx + 1].toInt() and 0xFF
                             val b2 = buf[bIdx + 2].toInt() and 0xFF
-                            if ((srcX and 1) == 0) (b0 shl 4) or (b2 and 0x0F)
-                            else (b1 shl 4) or ((b2 ushr 4) and 0x0F)
-                        } else 0
-                    } else {
-                        val bIdx = rowOff + srcX * 2
-                        if (bIdx + 1 < bufSize) {
-                            (buf[bIdx].toInt() and 0xFF) or ((buf[bIdx + 1].toInt() and 0xFF) shl 8)
-                        } else 0
+                            val dn0 = (b0 shl 4) or (b2 and 0x0F)
+                            val dn1 = (b1 shl 4) or ((b2 ushr 4) and 0x0F)
+                            val v0 = (dn0 - rowBl0) * rowInv0
+                            val v1 = (dn1 - rowBl1) * rowInv1
+                            out[dstRow + x] = if (v0 < 0f) 0f else if (v0 > 1f) 1f else v0
+                            out[dstRow + x + 1] = if (v1 < 0f) 0f else if (v1 > 1f) 1f else v1
+                        } else {
+                            out[dstRow + x] = 0f
+                            out[dstRow + x + 1] = 0f
+                        }
+                        x += 2
                     }
-
-                    val cfaIdx = cfaChannelIndex(x, y, cfaPattern)
-                    val bl = blackLevel[cfaIdx]
-                    val denom = max(1f, whiteLevel - bl)
-                    out[dstRow + x] = ((rawDn - bl) / denom).coerceIn(0f, 1f)
+                    if (evenW < outW) {
+                        val srcX = cropLeft + evenW
+                        val bIdx = rowOff + (srcX ushr 1) * 3
+                        val dn = if (bIdx + 2 < bufSize) {
+                            val b0 = buf[bIdx].toInt() and 0xFF
+                            val b2 = buf[bIdx + 2].toInt() and 0x0F
+                            (b0 shl 4) or b2
+                        } else 0
+                        out[dstRow + evenW] = ((dn - rowBl0) * rowInv0).coerceIn(0f, 1f)
+                    }
+                } else {
+                    var x = 0
+                    var bIdx = rowOff + cropLeft * 2
+                    while (x < evenW && bIdx + 3 < bufSize) {
+                        val dn0 = (buf[bIdx].toInt() and 0xFF) or ((buf[bIdx + 1].toInt() and 0xFF) shl 8)
+                        val dn1 = (buf[bIdx + 2].toInt() and 0xFF) or ((buf[bIdx + 3].toInt() and 0xFF) shl 8)
+                        val v0 = (dn0 - rowBl0) * rowInv0
+                        val v1 = (dn1 - rowBl1) * rowInv1
+                        out[dstRow + x] = if (v0 < 0f) 0f else if (v0 > 1f) 1f else v0
+                        out[dstRow + x + 1] = if (v1 < 0f) 0f else if (v1 > 1f) 1f else v1
+                        x += 2
+                        bIdx += 4
+                    }
+                    while (x < outW) {
+                        val idx = rowOff + (cropLeft + x) * 2
+                        val dn = if (idx + 1 < bufSize) {
+                            (buf[idx].toInt() and 0xFF) or ((buf[idx + 1].toInt() and 0xFF) shl 8)
+                        } else 0
+                        val bl = if ((x and 1) == 0) rowBl0 else rowBl1
+                        val inv = if ((x and 1) == 0) rowInv0 else rowInv1
+                        out[dstRow + x] = ((dn - bl) * inv).coerceIn(0f, 1f)
+                        x++
+                    }
                 }
             }
         }
@@ -688,15 +739,30 @@ object RawHdrProcessor {
         val wlInt = wl.roundToInt()
         val blArr = metadata.blackLevel
         val cfa = metadata.cfaPattern
+        val evenW = w and -2
         ParallelExec.parallelRows(h) { yStart, yEnd ->
             for (y in yStart until yEnd) {
                 val rowOff = y * w
-                for (x in 0 until w) {
+                val c0 = cfaChannelIndex(0, y, cfa)
+                val c1 = cfaChannelIndex(1, y, cfa)
+                val bl0 = blArr[c0]; val span0 = wl - bl0
+                val bl1 = blArr[c1]; val span1 = wl - bl1
+                var x = 0
+                while (x < evenW) {
                     val idx = rowOff + x
-                    val cfaIdx = cfaChannelIndex(x, y, cfa)
-                    val bl = blArr[cfaIdx]
-                    val dn = (linearBayer[idx].coerceAtLeast(0f) * (wl - bl) + bl).roundToInt()
-                    out[idx] = dn.coerceIn(0, wlInt).toShort()
+                    val v0 = linearBayer[idx]
+                    val dn0 = ((if (v0 > 0f) v0 else 0f) * span0 + bl0 + 0.5f).toInt()
+                    out[idx] = (if (dn0 < 0) 0 else if (dn0 > wlInt) wlInt else dn0).toShort()
+                    val v1 = linearBayer[idx + 1]
+                    val dn1 = ((if (v1 > 0f) v1 else 0f) * span1 + bl1 + 0.5f).toInt()
+                    out[idx + 1] = (if (dn1 < 0) 0 else if (dn1 > wlInt) wlInt else dn1).toShort()
+                    x += 2
+                }
+                if (evenW < w) {
+                    val idx = rowOff + evenW
+                    val v = linearBayer[idx]
+                    val dn = ((if (v > 0f) v else 0f) * span0 + bl0 + 0.5f).toInt()
+                    out[idx] = (if (dn < 0) 0 else if (dn > wlInt) wlInt else dn).toShort()
                 }
             }
         }

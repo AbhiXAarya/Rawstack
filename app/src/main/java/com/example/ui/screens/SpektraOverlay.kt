@@ -31,6 +31,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -40,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -212,6 +215,7 @@ fun SpektraRoundButton(
 fun SpektraPanelOverlay(
     settings: SensorSettings,
     gpuPreviewEnabled: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
     onUpdateLook: (look: SpektraFilmLook, strength: Float) -> Unit,
     onUpdateGrain: (intensity: Float, saturation: Float, size: Float) -> Unit,
     onUpdateHalation: (intensity: Float, scatterScale: Float) -> Unit,
@@ -221,7 +225,13 @@ fun SpektraPanelOverlay(
     modifier: Modifier = Modifier,
 ) {
     var activeTab by remember { mutableStateOf(SpektraTab.LOOK) }
-    val effectsActive = SpektraEffectsProcessor.isActive(settings)
+    val spektraOn = settings.spektraEnabled
+    val hasAnyEffect = (settings.spektraFilmLook != SpektraFilmLook.NONE && settings.spektraLookStrength > 0.001f) ||
+        settings.spektraGrainIntensity > 0.001f ||
+        settings.spektraHalationIntensity > 0.001f ||
+        settings.spektraGlimmerglass > 0.001f ||
+        settings.spektraMist > 0.001f
+    val toggleCd = stringResource(R.string.cd_toggle_spektra)
     val sweepBrush = remember { Brush.sweepGradient(SpectrumColors) }
 
     Surface(
@@ -264,18 +274,26 @@ fun SpektraPanelOverlay(
                     )
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = if (gpuPreviewEnabled) CameraYellow.copy(alpha = 0.18f) else Color(0x22FFFFFF),
+                        color = when {
+                            !spektraOn -> Color(0x22FFFFFF)
+                            gpuPreviewEnabled -> CameraYellow.copy(alpha = 0.18f)
+                            else -> Color(0x22FFFFFF)
+                        },
                     ) {
                         Text(
-                            text = if (gpuPreviewEnabled) "LIVE GPU" else "ON EXPORT",
+                            text = when {
+                                !spektraOn -> "OFF"
+                                gpuPreviewEnabled -> "LIVE GPU"
+                                else -> "ON EXPORT"
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
-                            color = if (gpuPreviewEnabled) CameraYellow else Color(0xFFB0B0B6),
+                            color = if (spektraOn && gpuPreviewEnabled) CameraYellow else Color(0xFFB0B0B6),
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (effectsActive) {
+                    if (hasAnyEffect) {
                         Text(
                             text = "Reset",
                             style = MaterialTheme.typography.labelSmall.copy(
@@ -287,10 +305,25 @@ fun SpektraPanelOverlay(
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
                                 .clickable(onClick = onResetEffects)
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
                                 .testTag("spektra_reset_button"),
                         )
                     }
+                    Switch(
+                        checked = spektraOn,
+                        onCheckedChange = onToggleEnabled,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.Black,
+                            checkedTrackColor = CameraYellow,
+                            checkedBorderColor = CameraYellow,
+                            uncheckedThumbColor = Color(0xFFC5C5CC),
+                            uncheckedTrackColor = Color(0x33FFFFFF),
+                            uncheckedBorderColor = Color(0x55FFFFFF),
+                        ),
+                        modifier = Modifier
+                            .semantics { contentDescription = toggleCd }
+                            .testTag("spektra_enabled_switch"),
+                    )
                     IconButton(
                         onClick = onClose,
                         modifier = Modifier.testTag("close_spektra_panel"),
@@ -306,6 +339,12 @@ fun SpektraPanelOverlay(
             }
 
             // 4-tab pill bar: Look | Grain | Halation | Bloom
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (spektraOn) 1f else 0.45f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -473,6 +512,7 @@ fun SpektraPanelOverlay(
                         },
                     )
                 }
+            }
             }
         }
     }

@@ -43,6 +43,8 @@ import com.example.raw.RawHdrProcessor
 import com.example.raw.RawThumbnailGenerator
 import com.example.raw.StackedHdrResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -585,6 +587,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         settingsRepo.updateLookStyle(contrast, saturation)
     }
 
+    fun setSpektraEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.updateSpektraEnabled(enabled)
+    }
+
     fun updateSpektraLook(look: com.example.data.SpektraFilmLook, strength: Float) = viewModelScope.launch {
         settingsRepo.updateSpektraLook(look, strength)
     }
@@ -938,91 +944,109 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         var lj92Stats: Lj92Stats? = null
                         var savedDng: DngExportResult? = null
 
-                        if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
-                            _studioState.update {
-                                it.copy(processingProgress = 0.70f, processingLabel = "Rendering Rec.709 JPEG…")
-                            }
-                            var jpgRenderMs = 0L
-                            var jpgEncodeMs = 0L
-                            var jpgWriteMs = 0L
-                            val jpgRes = JpegExporter.exportToMediaStore(
-                                context = appContext,
-                                stacked = stacked,
-                                settings = activeSettings,
-                                activeLut = _studioState.value.activeCubeLut,
-                                quality = 97,
-                                onStageTiming = { rMs, eMs, wMs ->
-                                    jpgRenderMs = rMs
-                                    jpgEncodeMs = eMs
-                                    jpgWriteMs = wMs
-                                },
-                                onNightProgress = { idx, total ->
-                                    _studioState.update {
-                                        it.copy(
-                                            processingProgress = 0.70f + 0.12f * (idx.toFloat() / total.coerceAtLeast(1)),
-                                            processingLabel = "Night AI · tile $idx/$total…",
-                                        )
-                                    }
-                                },
-                            )
-                            jpgRes.fold(
-                                onSuccess = { j ->
-                                    val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
-                                    parts += "JPEG $mb"
-                                    timingParts += "render[${JpegExporter.lastRenderBackend}] ${jpgRenderMs}ms"
-                                    timingParts += "jpg ${jpgEncodeMs + jpgWriteMs}ms"
-                                },
-                                onFailure = { err -> parts += "JPEG err: ${err.message}" },
-                            )
-                        }
-
-                        if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
+                        val doJpg = fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH
+                        val doDng = fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH
+                        if (doJpg || doDng) {
                             _studioState.update {
                                 it.copy(
-                                    processingProgress = 0.82f,
-                                    processingLabel = if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
-                                        "Encoding Lossless JPEG (LJ92)…"
-                                    } else {
-                                        "Writing Uncompressed DNG…"
+                                    processingProgress = 0.72f,
+                                    processingLabel = when {
+                                        doJpg && doDng -> "Exporting JPEG + DNG…"
+                                        doJpg -> "Rendering Rec.709 JPEG…"
+                                        mode == ExportMode.LOSSLESS_LJ92_12BIT -> "Encoding Lossless JPEG (LJ92)…"
+                                        else -> "Writing Uncompressed DNG…"
                                     },
                                 )
                             }
-                            val tDng0 = System.nanoTime()
-                            val exportResult = DngExporter.exportToMediaStore(
-                                context = appContext,
-                                stacked = stacked,
-                                exportMode = mode,
-                                dcpProfile = _studioState.value.activeDcp,
-                                verifyRoundTrip = false,
-                            )
-                            val dngMs = (System.nanoTime() - tDng0) / 1_000_000L
-                            exportResult.fold(
-                                onSuccess = { exp ->
-                                    savedDng = exp
-                                    timingParts += "dng ${dngMs}ms"
-                                    val rawBytes = stacked.bayer12Bit.size * 2L
-                                    val ratio = if (rawBytes > 0L) {
-                                        ((1f - exp.fileSizeBytes.toFloat() / rawBytes.toFloat()) * 100f).coerceAtLeast(0f)
-                                    } else 0f
-                                    lj92Stats = Lj92Stats(
-                                        encodedBytes = exp.fileSizeBytes,
-                                        rawBytes = rawBytes,
-                                        compressionRatioPercent = ratio,
-                                        maxPixelError = 0,
-                                        isBitExact = true,
-                                        encodeTimeMs = stacked.processingTimeMs,
-                                    )
-                                    val mb = "%.2f MB".format(exp.fileSizeBytes / (1024f * 1024f))
-                                    val pct = "%.0f%%".format(ratio)
-                                    parts += if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
-                                        "LJ92 DNG $mb (-$pct)"
-                                    } else {
-                                        "DNG $mb"
-                                    }
-                                },
-                                onFailure = { err -> parts += "DNG err: ${err.message}" },
-                            )
                         }
+
+                        var jpgRenderMs = 0L
+                        var jpgEncodeMs = 0L
+                        var jpgWriteMs = 0L
+                        var dngMs = 0L
+                        val activeLutSnapshot = _studioState.value.activeCubeLut
+                        val activeDcpSnapshot = _studioState.value.activeDcp
+
+                        val (jpgOutcome, dngOutcome) = coroutineScope {
+                            val jpgJob = if (doJpg) {
+                                async(Dispatchers.Default) {
+                                    JpegExporter.exportToMediaStore(
+                                        context = appContext,
+                                        stacked = stacked,
+                                        settings = activeSettings,
+                                        activeLut = activeLutSnapshot,
+                                        quality = 97,
+                                        onStageTiming = { rMs, eMs, wMs ->
+                                            jpgRenderMs = rMs
+                                            jpgEncodeMs = eMs
+                                            jpgWriteMs = wMs
+                                        },
+                                        onNightProgress = { idx, total ->
+                                            _studioState.update {
+                                                it.copy(
+                                                    processingProgress = 0.72f + 0.14f * (idx.toFloat() / total.coerceAtLeast(1)),
+                                                    processingLabel = "Night AI · tile $idx/$total…",
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                            } else null
+
+                            val dngJob = if (doDng) {
+                                async(Dispatchers.IO) {
+                                    val tDng0 = System.nanoTime()
+                                    val res = DngExporter.exportToMediaStore(
+                                        context = appContext,
+                                        stacked = stacked,
+                                        exportMode = mode,
+                                        dcpProfile = activeDcpSnapshot,
+                                        verifyRoundTrip = false,
+                                    )
+                                    dngMs = (System.nanoTime() - tDng0) / 1_000_000L
+                                    res
+                                }
+                            } else null
+
+                            jpgJob?.await() to dngJob?.await()
+                        }
+
+                        jpgOutcome?.fold(
+                            onSuccess = { j ->
+                                val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
+                                parts += "JPEG $mb"
+                                timingParts += "render[${JpegExporter.lastRenderBackend}] ${jpgRenderMs}ms"
+                                timingParts += "jpg ${jpgEncodeMs + jpgWriteMs}ms"
+                            },
+                            onFailure = { err -> parts += "JPEG err: ${err.message}" },
+                        )
+
+                        dngOutcome?.fold(
+                            onSuccess = { exp ->
+                                savedDng = exp
+                                timingParts += "dng ${dngMs}ms"
+                                val rawBytes = stacked.bayer12Bit.size * 2L
+                                val ratio = if (rawBytes > 0L) {
+                                    ((1f - exp.fileSizeBytes.toFloat() / rawBytes.toFloat()) * 100f).coerceAtLeast(0f)
+                                } else 0f
+                                lj92Stats = Lj92Stats(
+                                    encodedBytes = exp.fileSizeBytes,
+                                    rawBytes = rawBytes,
+                                    compressionRatioPercent = ratio,
+                                    maxPixelError = 0,
+                                    isBitExact = true,
+                                    encodeTimeMs = stacked.processingTimeMs,
+                                )
+                                val mb = "%.2f MB".format(exp.fileSizeBytes / (1024f * 1024f))
+                                val pct = "%.0f%%".format(ratio)
+                                parts += if (mode == ExportMode.LOSSLESS_LJ92_12BIT) {
+                                    "LJ92 DNG $mb (-$pct)"
+                                } else {
+                                    "DNG $mb"
+                                }
+                            },
+                            onFailure = { err -> parts += "DNG err: ${err.message}" },
+                        )
 
                         val totalMs = (System.nanoTime() - tStack0) / 1_000_000L
                         val perfSummary = "${timingParts.joinToString(" · ")} · total ${totalMs}ms"
@@ -1208,63 +1232,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (autoExportBurst) {
                 val parts = mutableListOf<String>()
                 val fmt = currentSettings.burstExportFormat
-                if (fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH) {
-                    _studioState.update {
-                        it.copy(processingProgress = 0.90f, processingLabel = "Exporting HDR JPEG…")
-                    }
-                    val jpgRes = JpegExporter.exportToMediaStore(
-                        context = appContext,
-                        stacked = stacked,
-                        settings = currentSettings,
-                        activeLut = _studioState.value.activeCubeLut,
-                        quality = 97,
-                        onNightProgress = { idx, total ->
-                            _studioState.update {
-                                it.copy(processingLabel = "Night AI · tile $idx/$total…")
-                            }
-                        },
-                    )
-                    jpgRes.fold(
-                        onSuccess = { j ->
-                            val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
-                            parts += "JPEG $mb"
-                        },
-                        onFailure = { err ->
-                            parts += "JPEG err: ${err.message}"
-                        },
-                    )
-                }
-                if (fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH) {
-                    val dngMode = currentSettings.defaultExportMode
+                val doJpg = fmt == BurstExportFormat.JPEG || fmt == BurstExportFormat.BOTH
+                val doDng = fmt == BurstExportFormat.DNG || fmt == BurstExportFormat.BOTH
+                val dngMode = currentSettings.defaultExportMode
+                if (doJpg || doDng) {
                     _studioState.update {
                         it.copy(
-                            processingProgress = 0.95f,
-                            processingLabel = if (dngMode == ExportMode.LOSSLESS_LJ92_12BIT) {
-                                "Exporting Lossless LJ92 DNG…"
-                            } else {
-                                "Exporting Uncompressed DNG…"
+                            processingProgress = 0.90f,
+                            processingLabel = when {
+                                doJpg && doDng -> "Exporting HDR JPEG + DNG…"
+                                doJpg -> "Exporting HDR JPEG…"
+                                dngMode == ExportMode.LOSSLESS_LJ92_12BIT -> "Exporting Lossless LJ92 DNG…"
+                                else -> "Exporting Uncompressed DNG…"
                             },
                         )
                     }
-                    val dngRes = DngExporter.exportToMediaStore(
-                        context = appContext,
-                        stacked = stacked,
-                        exportMode = dngMode,
-                        dcpProfile = _studioState.value.activeDcp,
-                        verifyRoundTrip = false,
-                    )
-                    dngRes.fold(
-                        onSuccess = { d ->
-                            exportedDng = d
-                            val mb = "%.2f MB".format(d.fileSizeBytes / (1024f * 1024f))
-                            val label = if (d.compressionTag == 7) "LJ92 DNG" else "DNG"
-                            parts += "$label $mb"
-                        },
-                        onFailure = { err ->
-                            parts += "DNG err: ${err.message}"
-                        },
-                    )
                 }
+                val activeLutSnapshot = _studioState.value.activeCubeLut
+                val activeDcpSnapshot = _studioState.value.activeDcp
+                val (jpgOutcome, dngOutcome) = coroutineScope {
+                    val jpgJob = if (doJpg) {
+                        async(Dispatchers.Default) {
+                            JpegExporter.exportToMediaStore(
+                                context = appContext,
+                                stacked = stacked,
+                                settings = currentSettings,
+                                activeLut = activeLutSnapshot,
+                                quality = 97,
+                                onNightProgress = { idx, total ->
+                                    _studioState.update {
+                                        it.copy(processingLabel = "Night AI · tile $idx/$total…")
+                                    }
+                                },
+                            )
+                        }
+                    } else null
+                    val dngJob = if (doDng) {
+                        async(Dispatchers.IO) {
+                            DngExporter.exportToMediaStore(
+                                context = appContext,
+                                stacked = stacked,
+                                exportMode = dngMode,
+                                dcpProfile = activeDcpSnapshot,
+                                verifyRoundTrip = false,
+                            )
+                        }
+                    } else null
+                    jpgJob?.await() to dngJob?.await()
+                }
+                jpgOutcome?.fold(
+                    onSuccess = { j ->
+                        val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
+                        parts += "JPEG $mb"
+                    },
+                    onFailure = { err ->
+                        parts += "JPEG err: ${err.message}"
+                    },
+                )
+                dngOutcome?.fold(
+                    onSuccess = { d ->
+                        exportedDng = d
+                        val mb = "%.2f MB".format(d.fileSizeBytes / (1024f * 1024f))
+                        val label = if (d.compressionTag == 7) "LJ92 DNG" else "DNG"
+                        parts += "$label $mb"
+                    },
+                    onFailure = { err ->
+                        parts += "DNG err: ${err.message}"
+                    },
+                )
                 val dims = "${stacked.bayerWidth}×${stacked.bayerHeight}"
                 notice = "HDR ${stacked.frameCount}F · $dims · ${parts.joinToString(" + ")}"
             }
@@ -1486,6 +1521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        com.example.gl.GpuRawExportEngine.release()
         NightOnnxDenoiser.releaseSession()
         portraitProcessor.release()
         cameraController.release()

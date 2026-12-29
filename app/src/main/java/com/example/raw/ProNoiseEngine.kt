@@ -133,6 +133,23 @@ object ProNoiseEngine {
         return Triple(out, nw, nh)
     }
 
+    internal class RefPyramid(
+        val ref0: FloatArray, val w0: Int, val h0: Int,
+        val ref1: FloatArray, val w1: Int, val h1: Int,
+        val ref2: FloatArray, val w2: Int, val h2: Int,
+    )
+
+    internal class WienerScratch(subPx: Int) {
+        val weightNorm = FloatArray(subPx)
+        val deltaAcc = FloatArray(subPx)
+    }
+
+    internal fun buildRefPyramid(refLuma: FloatArray, lumaW: Int, lumaH: Int): RefPyramid {
+        val (ref1, w1, h1) = downsample2x(refLuma, lumaW, lumaH)
+        val (ref2, w2, h2) = downsample2x(ref1, w1, h1)
+        return RefPyramid(refLuma, lumaW, lumaH, ref1, w1, h1, ref2, w2, h2)
+    }
+
     /**
      * 3-level coarse-to-fine tiled pyramid block matching producing even-aligned per-tile
      * full-resolution CFA-safe motion vectors.
@@ -144,18 +161,17 @@ object ProNoiseEngine {
         lumaH: Int, // fullH / 2
         evScale: Float,
         noiseModel: SensorNoiseModel,
+        refPyramid: RefPyramid? = null,
     ): TileFlowField {
-        // Pyramid: L0 = fullW/2, L1 = fullW/4, L2 = fullW/8
-        val (ref1, w1, h1) = downsample2x(refLuma, lumaW, lumaH)
+        val rp = refPyramid ?: buildRefPyramid(refLuma, lumaW, lumaH)
         val (cur1, _, _) = downsample2x(curLuma, lumaW, lumaH)
-        val (ref2, w2, h2) = downsample2x(ref1, w1, h1)
-        val (cur2, _, _) = downsample2x(cur1, w1, h1)
+        val (cur2, _, _) = downsample2x(cur1, rp.w1, rp.h1)
 
         // Global coarse anchor search at L2 (±6 -> ±48 full-res px)
         val (gDx2, gDy2) = searchBlockL1(
-            ref = ref2, cur = cur2, w = w2, h = h2,
-            x0 = w2 / 6, y0 = h2 / 6,
-            bw = max(8, w2 * 2 / 3), bh = max(8, h2 * 2 / 3),
+            ref = rp.ref2, cur = cur2, w = rp.w2, h = rp.h2,
+            x0 = rp.w2 / 6, y0 = rp.h2 / 6,
+            bw = max(8, rp.w2 * 2 / 3), bh = max(8, rp.h2 * 2 / 3),
             baseDx = 0, baseDy = 0, radius = 6, evScale = evScale,
         )
 
@@ -173,34 +189,37 @@ object ProNoiseEngine {
             for (ty in tyStart until tyEnd) {
                 val yL0 = ty * tileL0
                 val bhL0 = min(tileL0, lumaH - yL0)
+                val bwMinH = max(4, bhL0)
                 for (tx in 0 until cols) {
                     val xL0 = tx * tileL0
                     val bwL0 = min(tileL0, lumaW - xL0)
+                    val bwMinW = max(4, bwL0)
 
                     // Level 1 refine around global L2 shift
                     val (d1x, d1y) = searchBlockL1(
-                        ref = ref1, cur = cur1, w = w1, h = h1,
+                        ref = rp.ref1, cur = cur1, w = rp.w1, h = rp.h1,
                         x0 = xL0 / 2, y0 = yL0 / 2,
                         bw = max(4, bwL0 / 2), bh = max(4, bhL0 / 2),
                         baseDx = gDx2 * 2, baseDy = gDy2 * 2,
                         radius = 2, evScale = evScale,
                     )
 
-                    // Level 0 fine refine in L0 (= 2-px even full-res Bayer grid)
+                    // Level 0 fine refine in L0 (= 2-px even full-res Bayer grid; step=2 for speed)
                     val (d0x, d0y, bestMad) = searchBlockL1WithError(
                         ref = refLuma, cur = curLuma, w = lumaW, h = lumaH,
                         x0 = xL0, y0 = yL0,
-                        bw = max(4, bwL0), bh = max(4, bhL0),
+                        bw = bwMinW, bh = bwMinH,
                         baseDx = d1x * 2, baseDy = d1y * 2,
                         radius = 2, evScale = evScale,
+                        forceStep = 2,
                     )
 
-                    // Parabolic sub-pixel refinement on the 4 immediate neighbors of (d0x, d0y)
-                    val eC = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x, d0y, evScale)
-                    val eL = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x - 1, d0y, evScale)
-                    val eR = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x + 1, d0y, evScale)
-                    val eU = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x, d0y - 1, evScale)
-                    val eD = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x, d0y + 1, evScale)
+                    // Parabolic sub-pixel refinement (reuse center score from search!)
+                    val eC = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, bwMinW, bwMinH, d0x, d0y, evScale, 2)
+                    val eL = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, bwMinW, bwMinH, d0x - 1, d0y, evScale, 2)
+                    val eR = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, bwMinW, bwMinH, d0x + 1, d0y, evScale, 2)
+                    val eU = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, bwMinW, bwMinH, d0x, d0y - 1, evScale, 2)
+                    val eD = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, bwMinW, bwMinH, d0x, d0y + 1, evScale, 2)
                     val denomX = eL - 2f * eC + eR
                     val denomY = eU - 2f * eC + eD
                     val fracX = if (denomX > 1e-5f) (0.5f * (eL - eR) / denomX).coerceIn(-0.5f, 0.5f) else 0f
@@ -308,26 +327,43 @@ object ProNoiseEngine {
         dx: Int,
         dy: Int,
         evScale: Float,
+        forceStep: Int = 0,
     ): Float {
-        val step = if (bw * bh > 256) 2 else 1
+        val step = if (forceStep > 0) forceStep else if (bw * bh > 256) 2 else 1
         var err = 0f
         var cnt = 0
         val yEnd = min(h, y0 + bh)
         val xEnd = min(w, x0 + bw)
+        val inBounds = (x0 + dx >= 0) && (xEnd - 1 + dx < w) && (y0 + dy >= 0) && (yEnd - 1 + dy < h)
         var y = y0
-        while (y < yEnd) {
-            val sy = (y + dy).coerceIn(0, h - 1)
-            val rOff = y * w
-            val sOff = sy * w
-            var x = x0
-            while (x < xEnd) {
-                val sx = (x + dx).coerceIn(0, w - 1)
-                val d = abs(cur[sOff + sx] * evScale - ref[rOff + x])
-                err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
-                cnt++
-                x += step
+        if (inBounds) {
+            while (y < yEnd) {
+                val rOff = y * w
+                val sOff = (y + dy) * w + dx
+                var x = x0
+                while (x < xEnd) {
+                    val d = abs(cur[sOff + x] * evScale - ref[rOff + x])
+                    err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
+                    cnt++
+                    x += step
+                }
+                y += step
             }
-            y += step
+        } else {
+            while (y < yEnd) {
+                val sy = (y + dy).coerceIn(0, h - 1)
+                val rOff = y * w
+                val sOff = sy * w
+                var x = x0
+                while (x < xEnd) {
+                    val sx = (x + dx).coerceIn(0, w - 1)
+                    val d = abs(cur[sOff + sx] * evScale - ref[rOff + x])
+                    err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
+                    cnt++
+                    x += step
+                }
+                y += step
+            }
         }
         return if (cnt > 0) err / cnt else Float.MAX_VALUE
     }
@@ -363,8 +399,9 @@ object ProNoiseEngine {
         baseDy: Int,
         radius: Int,
         evScale: Float,
+        forceStep: Int = 0,
     ): Triple<Int, Int, Float> {
-        val step = if (bw * bh > 256) 2 else 1
+        val step = if (forceStep > 0) forceStep else if (bw * bh > 256) 2 else 1
         var bestDx = baseDx
         var bestDy = baseDy
         var bestMad = Float.MAX_VALUE
@@ -373,27 +410,41 @@ object ProNoiseEngine {
 
         for (oy in -radius..radius) {
             val dy = baseDy + oy
+            val yInBounds = (y0 + dy >= 0) && (yEnd - 1 + dy < h)
             for (ox in -radius..radius) {
                 val dx = baseDx + ox
+                val inBounds = yInBounds && (x0 + dx >= 0) && (xEnd - 1 + dx < w)
                 var err = 0f
                 var cnt = 0
                 var y = y0
-                while (y < yEnd) {
-                    val sy = (y + dy).coerceIn(0, h - 1)
-                    val rOff = y * w
-                    val sOff = sy * w
-                    var x = x0
-                    while (x < xEnd) {
-                        val sx = (x + dx).coerceIn(0, w - 1)
-                        val r = ref[rOff + x]
-                        val s = cur[sOff + sx] * evScale
-                        // Robust Huber-like truncation prevents small moving outliers from hijacking shift
-                        val d = abs(s - r)
-                        err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
-                        cnt++
-                        x += step
+                if (inBounds) {
+                    while (y < yEnd) {
+                        val rOff = y * w
+                        val sOff = (y + dy) * w + dx
+                        var x = x0
+                        while (x < xEnd) {
+                            val d = abs(cur[sOff + x] * evScale - ref[rOff + x])
+                            err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
+                            cnt++
+                            x += step
+                        }
+                        y += step
                     }
-                    y += step
+                } else {
+                    while (y < yEnd) {
+                        val sy = (y + dy).coerceIn(0, h - 1)
+                        val rOff = y * w
+                        val sOff = sy * w
+                        var x = x0
+                        while (x < xEnd) {
+                            val sx = (x + dx).coerceIn(0, w - 1)
+                            val d = abs(cur[sOff + sx] * evScale - ref[rOff + x])
+                            err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
+                            cnt++
+                            x += step
+                        }
+                        y += step
+                    }
                 }
                 val mad = if (cnt > 0) err / cnt else Float.MAX_VALUE
                 // Slight tie-breaker favoring smaller shift magnitude
@@ -432,7 +483,8 @@ object ProNoiseEngine {
         accumDelta: FloatArray,
         accumHighlightSum: FloatArray?,
         accumHighlightW: FloatArray?,
-        minMotionSub: ByteArray,
+        minMotionSub: ByteArray?,
+        scratch: WienerScratch? = null,
     ) {
         val subW = fullW / 2
         val subH = fullH / 2
@@ -449,9 +501,10 @@ object ProNoiseEngine {
         val ys = buildTileStarts(subH)
         val xs = buildTileStarts(subW)
 
-        // Reuse a single sub-plane scratch pair across all 4 phases (half the peak RAM vs 2 pairs!)
-        val weightNorm = FloatArray(subPx)
-        val deltaAcc = FloatArray(subPx)
+        // Reuse caller-supplied sub-plane scratch buffers across all frames when available
+        val activeScratch = scratch ?: WienerScratch(subPx)
+        val weightNorm = activeScratch.weightNorm
+        val deltaAcc = activeScratch.deltaAcc
 
         // Last tile in buildTileStarts may overlap its predecessor's band if dim isn't a multiple of STRIDE
         val regularEnd = if (ys.size >= 2 && ys[ys.lastIndex] < ys[ys.lastIndex - 1] + STRIDE) {
@@ -459,6 +512,10 @@ object ProNoiseEngine {
         } else {
             ys.size
         }
+
+        val hann = HANN_1D
+        val maxSubX = subW - 1
+        val maxSubY = subH - 1
 
         fun runTileRow(
             y0: Int,
@@ -480,53 +537,92 @@ object ProNoiseEngine {
                 val dySub = kotlin.math.floor(subDyS).toInt()
                 val fx = subDxS - dxSub
                 val fy = subDyS - dySub
-                val useBilinear = fx > 0.05f && fx < 0.95f || fy > 0.05f && fy < 0.95f
+                val useBilinear = (fx > 0.05f && fx < 0.95f) || (fy > 0.05f && fy < 0.95f)
 
-                // Gather 8x8 difference patch (DCT is linear: DCT(cur - ref) == DCT(cur) - DCT(ref),
-                // eliminating an entire 2D forward DCT per tile with mathematically identical output!).
-                // Sub-pixel bilinear runs strictly on the same CFA sub-plane so color parity is exact!
                 var meanRef = 0f
                 if (!useBilinear) {
-                    val ix = (if (fx >= 0.5f) dxSub + 1 else dxSub)
-                    val iy = (if (fy >= 0.5f) dySub + 1 else dySub)
-                    for (r in 0 until TILE) {
-                        val ry = (y0 + r) * 2 + pyOff
-                        val sy = ((y0 + r + iy).coerceIn(0, subH - 1)) * 2 + pyOff
-                        val refRow = ry * fullW
-                        val curRow = sy * fullW
-                        val pOff = r * TILE
-                        for (c in 0 until TILE) {
-                            val rx = (x0 + c) * 2 + pxOff
-                            val sx = ((x0 + c + ix).coerceIn(0, subW - 1)) * 2 + pxOff
-                            val rv = refBayer[refRow + rx]
-                            val sv = curBayer[curRow + sx] * evScale
-                            diffPatch[pOff + c] = sv - rv
-                            meanRef += rv
+                    val ix = if (fx >= 0.5f) dxSub + 1 else dxSub
+                    val iy = if (fy >= 0.5f) dySub + 1 else dySub
+                    val inBounds = (x0 + ix >= 0) && (x0 + ix + 7 <= maxSubX) && (y0 + iy >= 0) && (y0 + iy + 7 <= maxSubY)
+                    if (inBounds) {
+                        for (r in 0 until TILE) {
+                            val ry = (y0 + r) * 2 + pyOff
+                            val sy = (y0 + r + iy) * 2 + pyOff
+                            val refRow = ry * fullW + pxOff
+                            val curRow = sy * fullW + pxOff
+                            val pOff = r * TILE
+                            var rx = x0 * 2
+                            var sx = (x0 + ix) * 2
+                            for (c in 0 until TILE) {
+                                val rv = refBayer[refRow + rx]
+                                diffPatch[pOff + c] = curBayer[curRow + sx] * evScale - rv
+                                meanRef += rv
+                                rx += 2
+                                sx += 2
+                            }
+                        }
+                    } else {
+                        for (r in 0 until TILE) {
+                            val ry = (y0 + r) * 2 + pyOff
+                            val sy = (y0 + r + iy).coerceIn(0, maxSubY) * 2 + pyOff
+                            val refRow = ry * fullW
+                            val curRow = sy * fullW
+                            val pOff = r * TILE
+                            for (c in 0 until TILE) {
+                                val rx = (x0 + c) * 2 + pxOff
+                                val sx = (x0 + c + ix).coerceIn(0, maxSubX) * 2 + pxOff
+                                val rv = refBayer[refRow + rx]
+                                diffPatch[pOff + c] = curBayer[curRow + sx] * evScale - rv
+                                meanRef += rv
+                            }
                         }
                     }
                 } else {
                     val wx0 = 1f - fx
                     val wy0 = 1f - fy
-                    for (r in 0 until TILE) {
-                        val ry = (y0 + r) * 2 + pyOff
-                        val sy0s = (y0 + r + dySub).coerceIn(0, subH - 1)
-                        val sy1s = (sy0s + 1).coerceAtMost(subH - 1)
-                        val refRow = ry * fullW
-                        val curRow0 = (sy0s * 2 + pyOff) * fullW
-                        val curRow1 = (sy1s * 2 + pyOff) * fullW
-                        val pOff = r * TILE
-                        for (c in 0 until TILE) {
-                            val rx = (x0 + c) * 2 + pxOff
-                            val sx0s = (x0 + c + dxSub).coerceIn(0, subW - 1)
-                            val sx1s = (sx0s + 1).coerceAtMost(subW - 1)
-                            val sx0 = sx0s * 2 + pxOff
-                            val sx1 = sx1s * 2 + pxOff
-                            val top = curBayer[curRow0 + sx0] * wx0 + curBayer[curRow0 + sx1] * fx
-                            val bot = curBayer[curRow1 + sx0] * wx0 + curBayer[curRow1 + sx1] * fx
-                            val rv = refBayer[refRow + rx]
-                            val sv = (top * wy0 + bot * fy) * evScale
-                            diffPatch[pOff + c] = sv - rv
-                            meanRef += rv
+                    val inBounds = (x0 + dxSub >= 0) && (x0 + dxSub + 8 <= maxSubX) && (y0 + dySub >= 0) && (y0 + dySub + 8 <= maxSubY)
+                    if (inBounds) {
+                        for (r in 0 until TILE) {
+                            val ry = (y0 + r) * 2 + pyOff
+                            val sy0s = y0 + r + dySub
+                            val refRow = ry * fullW + pxOff
+                            val curRow0 = (sy0s * 2 + pyOff) * fullW + pxOff
+                            val curRow1 = ((sy0s + 1) * 2 + pyOff) * fullW + pxOff
+                            val pOff = r * TILE
+                            var rx = x0 * 2
+                            var sx0 = (x0 + dxSub) * 2
+                            for (c in 0 until TILE) {
+                                val sx1 = sx0 + 2
+                                val top = curBayer[curRow0 + sx0] * wx0 + curBayer[curRow0 + sx1] * fx
+                                val bot = curBayer[curRow1 + sx0] * wx0 + curBayer[curRow1 + sx1] * fx
+                                val rv = refBayer[refRow + rx]
+                                diffPatch[pOff + c] = (top * wy0 + bot * fy) * evScale - rv
+                                meanRef += rv
+                                rx += 2
+                                sx0 = sx1
+                            }
+                        }
+                    } else {
+                        for (r in 0 until TILE) {
+                            val ry = (y0 + r) * 2 + pyOff
+                            val sy0s = (y0 + r + dySub).coerceIn(0, maxSubY)
+                            val sy1s = (sy0s + 1).coerceAtMost(maxSubY)
+                            val refRow = ry * fullW
+                            val curRow0 = (sy0s * 2 + pyOff) * fullW
+                            val curRow1 = (sy1s * 2 + pyOff) * fullW
+                            val pOff = r * TILE
+                            for (c in 0 until TILE) {
+                                val rx = (x0 + c) * 2 + pxOff
+                                val sx0s = (x0 + c + dxSub).coerceIn(0, maxSubX)
+                                val sx1s = (sx0s + 1).coerceAtMost(maxSubX)
+                                val sx0 = sx0s * 2 + pxOff
+                                val sx1 = sx1s * 2 + pxOff
+                                val top = curBayer[curRow0 + sx0] * wx0 + curBayer[curRow0 + sx1] * fx
+                                val bot = curBayer[curRow1 + sx0] * wx0 + curBayer[curRow1 + sx1] * fx
+                                val rv = refBayer[refRow + rx]
+                                diffPatch[pOff + c] = (top * wy0 + bot * fy) * evScale - rv
+                                meanRef += rv
+                            }
                         }
                     }
                 }
@@ -536,46 +632,54 @@ object ProNoiseEngine {
                 val sigma2 = noiseModel.varianceAt(meanRef) * frameVarMult
                 val wienerNoise = max(1e-7f, cFactor * sigma2)
 
-                // Single Forward 2D DCT on difference patch
+                // Single Forward 2D Butterfly DCT on difference patch
                 dct2dForward(diffPatch, tmp, diffDct)
 
                 // Frequency-domain Wiener shrinkage delta: sum w_i * (T_cur - T_ref)
                 var avgWienerW = 0f
-                for (i in 0 until TILE * TILE) {
-                    val diff = diffDct[i]
-                    val d2 = diff * diff
-                    val wn = if (i == 0) wienerNoise * 0.55f else wienerNoise
-                    val w = wn / (d2 + wn)
-                    diffDct[i] = w * diff
-                    avgWienerW += w
+                val trackMotion = (phase == 0 && minMotionSub != null)
+                val dcWn = wienerNoise * 0.55f
+                run {
+                    val d0 = diffDct[0]
+                    val w0 = dcWn / (d0 * d0 + dcWn)
+                    diffDct[0] = w0 * d0
+                    if (trackMotion) avgWienerW += w0
                 }
-                avgWienerW *= (1f / (TILE * TILE))
+                for (i in 1 until TILE * TILE) {
+                    val diff = diffDct[i]
+                    val w = wienerNoise / (diff * diff + wienerNoise)
+                    diffDct[i] = w * diff
+                    if (trackMotion) avgWienerW += w
+                }
 
-                // Inverse 2D DCT back to spatial delta
+                // Inverse 2D Butterfly DCT back to spatial delta
                 dct2dInverse(diffDct, tmp, outPatch)
 
                 // 2D Hann overlap-add
                 for (r in 0 until TILE) {
-                    val wy = HANN_1D[r]
-                    val sy = y0 + r
-                    val dRow = sy * subW
+                    val wy = hann[r]
+                    val dRow = (y0 + r) * subW + x0
                     val pOff = r * TILE
-                    for (c in 0 until TILE) {
-                        val w2 = wy * HANN_1D[c]
-                        val idx = dRow + (x0 + c)
-                        deltaAcc[idx] += outPatch[pOff + c] * w2
-                        weightNorm[idx] += w2
-                    }
+                    val w0 = wy * hann[0]; val w1 = wy * hann[1]; val w2 = wy * hann[2]; val w3 = wy * hann[3]
+                    val w4 = wy * hann[4]; val w5 = wy * hann[5]; val w6 = wy * hann[6]; val w7 = wy * hann[7]
+                    deltaAcc[dRow] += outPatch[pOff] * w0; weightNorm[dRow] += w0
+                    deltaAcc[dRow + 1] += outPatch[pOff + 1] * w1; weightNorm[dRow + 1] += w1
+                    deltaAcc[dRow + 2] += outPatch[pOff + 2] * w2; weightNorm[dRow + 2] += w2
+                    deltaAcc[dRow + 3] += outPatch[pOff + 3] * w3; weightNorm[dRow + 3] += w3
+                    deltaAcc[dRow + 4] += outPatch[pOff + 4] * w4; weightNorm[dRow + 4] += w4
+                    deltaAcc[dRow + 5] += outPatch[pOff + 5] * w5; weightNorm[dRow + 5] += w5
+                    deltaAcc[dRow + 6] += outPatch[pOff + 6] * w6; weightNorm[dRow + 6] += w6
+                    deltaAcc[dRow + 7] += outPatch[pOff + 7] * w7; weightNorm[dRow + 7] += w7
                 }
 
-                // Track minimum static weight per quarter-res pixel (only phase 0 writes)
-                if (phase == 0) {
-                    val confByte = (avgWienerW.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+                // Track minimum static weight per quarter-res pixel (only when motion mask requested)
+                if (trackMotion) {
+                    val confByte = ((avgWienerW * (1f / (TILE * TILE))).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
                     for (r in 0 until TILE) {
-                        val sRow = (y0 + r) * subW
+                        val sRow = (y0 + r) * subW + x0
                         for (c in 0 until TILE) {
-                            val sIdx = sRow + (x0 + c)
-                            val curConf = minMotionSub[sIdx].toInt() and 0xFF
+                            val sIdx = sRow + c
+                            val curConf = minMotionSub!![sIdx].toInt() and 0xFF
                             if (confByte < curConf) {
                                 minMotionSub[sIdx] = confByte.toByte()
                             }
@@ -679,55 +783,98 @@ object ProNoiseEngine {
         return list.toIntArray()
     }
 
+    // Exact unrolled orthonormal 8×8 separable butterfly DCT-II / IDCT-II (zero DCT_C lookup loops)
+    private const val INV_SQRT8 = 0.35355338f
+    private const val C2_0 = 0.46193977f  // 0.5 * cos(pi/8)
+    private const val C2_1 = 0.19134172f  // 0.5 * sin(pi/8)
+    private const val C1 = 0.49039264f    // 0.5 * cos(pi/16)
+    private const val C3 = 0.41573481f    // 0.5 * cos(3pi/16)
+    private const val C5 = 0.27778512f    // 0.5 * cos(5pi/16)
+    private const val C7 = 0.09754516f    // 0.5 * cos(7pi/16)
+
     private fun dct2dForward(src: FloatArray, tmp: FloatArray, dst: FloatArray) {
-        // Rows: tmp[r][k] = sum_n src[r][n] * C[k][n]
-        for (r in 0 until TILE) {
-            val rOff = r * TILE
-            for (k in 0 until TILE) {
-                val ck = DCT_C[k]
-                var s = 0f
-                for (n in 0 until TILE) {
-                    s += src[rOff + n] * ck[n]
-                }
-                tmp[rOff + k] = s
-            }
+        // 1D forward along rows
+        var r = 0
+        while (r < 64) {
+            val x0 = src[r]; val x1 = src[r + 1]; val x2 = src[r + 2]; val x3 = src[r + 3]
+            val x4 = src[r + 4]; val x5 = src[r + 5]; val x6 = src[r + 6]; val x7 = src[r + 7]
+            val s0 = x0 + x7; val d0 = x0 - x7
+            val s1 = x1 + x6; val d1 = x1 - x6
+            val s2 = x2 + x5; val d2 = x2 - x5
+            val s3 = x3 + x4; val d3 = x3 - x4
+            val e0 = s0 + s3; val e3 = s0 - s3
+            val e1 = s1 + s2; val e2 = s1 - s2
+            tmp[r] = (e0 + e1) * INV_SQRT8
+            tmp[r + 4] = (e0 - e1) * INV_SQRT8
+            tmp[r + 2] = e3 * C2_0 + e2 * C2_1
+            tmp[r + 6] = e3 * C2_1 - e2 * C2_0
+            tmp[r + 1] = d0 * C1 + d1 * C3 + d2 * C5 + d3 * C7
+            tmp[r + 3] = d0 * C3 - d1 * C7 - d2 * C1 - d3 * C5
+            tmp[r + 5] = d0 * C5 - d1 * C1 + d2 * C7 + d3 * C3
+            tmp[r + 7] = d0 * C7 - d1 * C5 + d2 * C3 - d3 * C1
+            r += 8
         }
-        // Cols: dst[u][k] = sum_r tmp[r][k] * C[u][r]
-        for (u in 0 until TILE) {
-            val cu = DCT_C[u]
-            val uOff = u * TILE
-            for (k in 0 until TILE) {
-                var s = 0f
-                for (r in 0 until TILE) {
-                    s += tmp[r * TILE + k] * cu[r]
-                }
-                dst[uOff + k] = s
-            }
+        // 1D forward along columns
+        for (c in 0 until 8) {
+            val x0 = tmp[c]; val x1 = tmp[c + 8]; val x2 = tmp[c + 16]; val x3 = tmp[c + 24]
+            val x4 = tmp[c + 32]; val x5 = tmp[c + 40]; val x6 = tmp[c + 48]; val x7 = tmp[c + 56]
+            val s0 = x0 + x7; val d0 = x0 - x7
+            val s1 = x1 + x6; val d1 = x1 - x6
+            val s2 = x2 + x5; val d2 = x2 - x5
+            val s3 = x3 + x4; val d3 = x3 - x4
+            val e0 = s0 + s3; val e3 = s0 - s3
+            val e1 = s1 + s2; val e2 = s1 - s2
+            dst[c] = (e0 + e1) * INV_SQRT8
+            dst[c + 32] = (e0 - e1) * INV_SQRT8
+            dst[c + 16] = e3 * C2_0 + e2 * C2_1
+            dst[c + 48] = e3 * C2_1 - e2 * C2_0
+            dst[c + 8] = d0 * C1 + d1 * C3 + d2 * C5 + d3 * C7
+            dst[c + 24] = d0 * C3 - d1 * C7 - d2 * C1 - d3 * C5
+            dst[c + 40] = d0 * C5 - d1 * C1 + d2 * C7 + d3 * C3
+            dst[c + 56] = d0 * C7 - d1 * C5 + d2 * C3 - d3 * C1
         }
     }
 
     private fun dct2dInverse(src: FloatArray, tmp: FloatArray, dst: FloatArray) {
-        // Cols: tmp[r][k] = sum_u src[u][k] * C[u][r]
-        for (r in 0 until TILE) {
-            val rOff = r * TILE
-            for (k in 0 until TILE) {
-                var s = 0f
-                for (u in 0 until TILE) {
-                    s += src[u * TILE + k] * DCT_C[u][r]
-                }
-                tmp[rOff + k] = s
-            }
+        // 1D inverse along columns
+        for (c in 0 until 8) {
+            val X0 = src[c]; val X1 = src[c + 8]; val X2 = src[c + 16]; val X3 = src[c + 24]
+            val X4 = src[c + 32]; val X5 = src[c + 40]; val X6 = src[c + 48]; val X7 = src[c + 56]
+            val e0 = (X0 + X4) * INV_SQRT8
+            val e1 = (X0 - X4) * INV_SQRT8
+            val e3 = X2 * C2_0 + X6 * C2_1
+            val e2 = X2 * C2_1 - X6 * C2_0
+            val s0 = e0 + e3; val s3 = e0 - e3
+            val s1 = e1 + e2; val s2 = e1 - e2
+            val d0 = X1 * C1 + X3 * C3 + X5 * C5 + X7 * C7
+            val d1 = X1 * C3 - X3 * C7 - X5 * C1 - X7 * C5
+            val d2 = X1 * C5 - X3 * C1 + X5 * C7 + X7 * C3
+            val d3 = X1 * C7 - X3 * C5 + X5 * C3 - X7 * C1
+            tmp[c] = s0 + d0; tmp[c + 56] = s0 - d0
+            tmp[c + 8] = s1 + d1; tmp[c + 48] = s1 - d1
+            tmp[c + 16] = s2 + d2; tmp[c + 40] = s2 - d2
+            tmp[c + 24] = s3 + d3; tmp[c + 32] = s3 - d3
         }
-        // Rows: dst[r][n] = sum_k tmp[r][k] * C[k][n]
-        for (r in 0 until TILE) {
-            val rOff = r * TILE
-            for (n in 0 until TILE) {
-                var s = 0f
-                for (k in 0 until TILE) {
-                    s += tmp[rOff + k] * DCT_C[k][n]
-                }
-                dst[rOff + n] = s
-            }
+        // 1D inverse along rows
+        var r = 0
+        while (r < 64) {
+            val X0 = tmp[r]; val X1 = tmp[r + 1]; val X2 = tmp[r + 2]; val X3 = tmp[r + 3]
+            val X4 = tmp[r + 4]; val X5 = tmp[r + 5]; val X6 = tmp[r + 6]; val X7 = tmp[r + 7]
+            val e0 = (X0 + X4) * INV_SQRT8
+            val e1 = (X0 - X4) * INV_SQRT8
+            val e3 = X2 * C2_0 + X6 * C2_1
+            val e2 = X2 * C2_1 - X6 * C2_0
+            val s0 = e0 + e3; val s3 = e0 - e3
+            val s1 = e1 + e2; val s2 = e1 - e2
+            val d0 = X1 * C1 + X3 * C3 + X5 * C5 + X7 * C7
+            val d1 = X1 * C3 - X3 * C7 - X5 * C1 - X7 * C5
+            val d2 = X1 * C5 - X3 * C1 + X5 * C7 + X7 * C3
+            val d3 = X1 * C7 - X3 * C5 + X5 * C3 - X7 * C1
+            dst[r] = s0 + d0; dst[r + 7] = s0 - d0
+            dst[r + 1] = s1 + d1; dst[r + 6] = s1 - d1
+            dst[r + 2] = s2 + d2; dst[r + 5] = s2 - d2
+            dst[r + 3] = s3 + d3; dst[r + 4] = s3 - d3
+            r += 8
         }
     }
 

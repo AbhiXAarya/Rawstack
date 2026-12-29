@@ -313,6 +313,7 @@ object JpegExporter {
                     val (mr, mg, mb) = when (settings.toneMapper) {
                         ToneMapperMode.AGX -> ColorScience.agxToneMapRgb(rLin, gLin, bLin, punchy = false)
                         ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(rLin, gLin, bLin, punchy = true)
+                        ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(rLin, gLin, bLin)
                         else -> Triple(
                             ColorScience.toneMapChannel(rLin, settings.toneMapper),
                             ColorScience.toneMapChannel(gLin, settings.toneMapper),

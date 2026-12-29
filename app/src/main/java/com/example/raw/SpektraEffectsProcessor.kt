@@ -19,13 +19,15 @@ import kotlin.math.roundToInt
 object SpektraEffectsProcessor {
 
     fun isActive(settings: SensorSettings): Boolean =
-        (settings.spektraFilmLook != SpektraFilmLook.NONE && settings.spektraLookStrength > 0.001f) ||
-            settings.spektraGrainIntensity > 0.001f ||
-            settings.spektraHalationIntensity > 0.001f ||
-            settings.spektraGlimmerglass > 0.001f ||
-            settings.spektraMist > 0.001f
+        settings.spektraEnabled && (
+            (settings.spektraFilmLook != SpektraFilmLook.NONE && settings.spektraLookStrength > 0.001f) ||
+                settings.spektraGrainIntensity > 0.001f ||
+                settings.spektraHalationIntensity > 0.001f ||
+                settings.spektraGlimmerglass > 0.001f ||
+                settings.spektraMist > 0.001f
+            )
 
-    /** Strictly disables `.cube` 3D LUTs whenever any Spektra look or effect is active. */
+    /** Strictly disables `.cube` 3D LUTs whenever Spektra is enabled with any active look or effect. */
     fun shouldBypassCubeLut(settings: SensorSettings): Boolean = isActive(settings)
 
     /**
