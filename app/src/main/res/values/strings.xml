@@ -33,5 +33,7 @@
     <string name="panel_nr_title">Noise Reduction</string>
     <string name="panel_tonemap_title">Tone Mapping</string>
     <string name="lut_empty_hint">Import a 33³ .cube LUT to preview it with live GPU rendering.</string>
+    <string name="spektra_label">Spektra</string>
+    <string name="cd_open_spektra">Open Spektra film emulation panel</string>
 </resources>
 

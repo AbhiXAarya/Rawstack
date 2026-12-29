@@ -38,6 +38,7 @@ import com.example.raw.DngExporter
 import com.example.raw.JpegExporter
 import com.example.raw.Lj92Codec
 import com.example.raw.Lj92Stats
+import com.example.raw.NightOnnxDenoiser
 import com.example.raw.RawHdrProcessor
 import com.example.raw.RawThumbnailGenerator
 import com.example.raw.StackedHdrResult
@@ -138,12 +139,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val portraitEngineProvider: StateFlow<String> = portraitProcessor.activeProvider
     val portraitDepthModelReady: StateFlow<Boolean> = portraitProcessor.isDepthModelReady
 
+    private val _nightModelReady = MutableStateFlow(false)
+    val nightModelReady: StateFlow<Boolean> = _nightModelReady.asStateFlow()
+
+    private val _nightDownloadProgress = MutableStateFlow<Float?>(null)
+    val nightDownloadProgress: StateFlow<Float?> = _nightDownloadProgress.asStateFlow()
+
+    private val _nightDownloadLabel = MutableStateFlow("")
+    val nightDownloadLabel: StateFlow<String> = _nightDownloadLabel.asStateFlow()
+
+    private val nightDownloadCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+
     @Volatile
     private var liveRawRenderer: LiveRawGlRenderer? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             _deviceCapabilities.value = VendorTagInspector.inspectDefaultCamera(appContext)
+            _nightModelReady.value = NightOnnxDenoiser.isModelAvailable(appContext)
             val luts = CubeLutLibrary.loadAll(appContext)
             _importedLuts.value = luts
             val savedPath = settings.value.activeCubeLutPath
@@ -465,7 +478,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 settings = activeSettings,
                                 buildPreviewRgb = false,
                             ) { _, _ -> }
-                            val rawBmp = JpegExporter.renderFullResFromBayer(stacked, activeSettings, activeLut)
+                            val (rawBmp, _) = JpegExporter.renderBestFullRes(
+                                stacked = stacked,
+                                settings = activeSettings,
+                                activeLut = activeLut,
+                                context = appContext,
+                            )
                             val (sensorDeg, isFront) = cameraController.getCurrentSensorOrientation()
                             val oriented = if (sensorDeg != 0 || isFront) {
                                 val mat = android.graphics.Matrix().apply {
@@ -565,6 +583,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setLookStyle(contrast: Float, saturation: Float) = viewModelScope.launch {
         settingsRepo.updateLookStyle(contrast, saturation)
+    }
+
+    fun updateSpektraLook(look: com.example.data.SpektraFilmLook, strength: Float) = viewModelScope.launch {
+        settingsRepo.updateSpektraLook(look, strength)
+    }
+
+    fun updateSpektraGrain(intensity: Float, saturation: Float, size: Float) = viewModelScope.launch {
+        settingsRepo.updateSpektraGrain(intensity, saturation, size)
+    }
+
+    fun updateSpektraHalation(intensity: Float, scatterScale: Float) = viewModelScope.launch {
+        settingsRepo.updateSpektraHalation(intensity, scatterScale)
+    }
+
+    fun updateSpektraBloom(glimmerglass: Float, mist: Float) = viewModelScope.launch {
+        settingsRepo.updateSpektraBloom(glimmerglass, mist)
+    }
+
+    fun resetSpektra() = viewModelScope.launch {
+        settingsRepo.resetSpektra()
     }
 
     fun setPhotoExportFormat(format: BurstExportFormat) = viewModelScope.launch {
@@ -669,6 +707,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLutStrength(strength: Float) = viewModelScope.launch {
         settingsRepo.updateLutStrength(strength)
         _studioState.update { it.copy(renderParams = it.renderParams.copy(lutStrength = strength)) }
+    }
+
+    fun setNightModeEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.updateNightModeEnabled(enabled)
+        if (!enabled) {
+            withContext(Dispatchers.IO) { NightOnnxDenoiser.releaseSession() }
+            _cameraNotice.value = "Night OFF · fast GPU ISP active"
+        } else if (!NightOnnxDenoiser.isModelAvailable(appContext)) {
+            _cameraNotice.value = "Night ON — import model_bayer.onnx in Settings or NR panel"
+        } else {
+            _cameraNotice.value = "Night ON · AI RAW denoiser armed for dark shots"
+        }
+    }
+
+    fun importNightModel(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val fileName = queryFileName(uri, NightOnnxDenoiser.MODEL_FILENAME)
+            withContext(Dispatchers.Main) {
+                _cameraNotice.value = "Validating $fileName…"
+            }
+            val result = NightOnnxDenoiser.importModelFromUri(appContext, uri, fileName)
+            result.fold(
+                onSuccess = { info ->
+                    settingsRepo.updateNightModelInfo(info.fileName, info.fileSizeBytes)
+                    settingsRepo.updateNightModeEnabled(true)
+                    _nightModelReady.value = true
+                    val sizeStr = NightOnnxDenoiser.formatFileSize(info.fileSizeBytes)
+                    val msg = "Night model ready: ${info.fileName} ($sizeStr)"
+                    _cameraNotice.value = msg
+                    _studioState.update { it.copy(statusBanner = msg, errorBanner = null) }
+                },
+                onFailure = { err ->
+                    val msg = "Night model error: ${err.message ?: "invalid ONNX file"}"
+                    _cameraNotice.value = msg
+                    _studioState.update { it.copy(errorBanner = msg) }
+                },
+            )
+        }
+    }
+
+    fun downloadNightModel() {
+        if (_nightDownloadProgress.value != null) return
+        nightDownloadCancelled.set(false)
+        _nightDownloadProgress.value = 0f
+        _nightDownloadLabel.value = "Connecting…"
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = NightOnnxDenoiser.downloadModel(
+                context = appContext,
+                isCancelled = { nightDownloadCancelled.get() },
+                onProgress = { downloaded, total ->
+                    val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                    val dlStr = NightOnnxDenoiser.formatFileSize(downloaded)
+                    val totStr = NightOnnxDenoiser.formatFileSize(total)
+                    _nightDownloadProgress.value = frac
+                    _nightDownloadLabel.value = if (downloaded >= total && total > 0L) {
+                        "Verifying SHA-256 & ONNX…"
+                    } else {
+                        "Downloading ${(frac * 100).toInt()}% · $dlStr / $totStr"
+                    }
+                },
+            )
+            result.fold(
+                onSuccess = { info ->
+                    settingsRepo.updateNightModelInfo(info.fileName, info.fileSizeBytes)
+                    settingsRepo.updateNightModeEnabled(true)
+                    _nightModelReady.value = true
+                    _nightDownloadProgress.value = null
+                    _nightDownloadLabel.value = ""
+                    val sizeStr = NightOnnxDenoiser.formatFileSize(info.fileSizeBytes)
+                    val msg = "Night model ready ($sizeStr · verified)"
+                    _cameraNotice.value = msg
+                    _studioState.update { it.copy(statusBanner = msg, errorBanner = null) }
+                },
+                onFailure = { err ->
+                    _nightDownloadProgress.value = null
+                    _nightDownloadLabel.value = ""
+                    val msg = if (nightDownloadCancelled.get()) {
+                        "Night download cancelled"
+                    } else {
+                        "Download failed: ${err.message ?: "network error"}"
+                    }
+                    _cameraNotice.value = msg
+                    _studioState.update { it.copy(errorBanner = if (nightDownloadCancelled.get()) null else msg) }
+                },
+            )
+        }
+    }
+
+    fun cancelNightDownload() {
+        nightDownloadCancelled.set(true)
+    }
+
+    fun removeNightModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            NightOnnxDenoiser.removeModel(appContext)
+            settingsRepo.updateNightModelInfo("", 0L)
+            settingsRepo.updateNightModeEnabled(false)
+            _nightModelReady.value = false
+            val msg = "Removed Night ONNX model"
+            _cameraNotice.value = msg
+            _studioState.update { it.copy(statusBanner = msg) }
+        }
     }
 
     fun clearCameraNotice() {
@@ -816,12 +956,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     jpgEncodeMs = eMs
                                     jpgWriteMs = wMs
                                 },
+                                onNightProgress = { idx, total ->
+                                    _studioState.update {
+                                        it.copy(
+                                            processingProgress = 0.70f + 0.12f * (idx.toFloat() / total.coerceAtLeast(1)),
+                                            processingLabel = "Night AI · tile $idx/$total…",
+                                        )
+                                    }
+                                },
                             )
                             jpgRes.fold(
                                 onSuccess = { j ->
                                     val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
                                     parts += "JPEG $mb"
-                                    timingParts += "render ${jpgRenderMs}ms"
+                                    timingParts += "render[${JpegExporter.lastRenderBackend}] ${jpgRenderMs}ms"
                                     timingParts += "jpg ${jpgEncodeMs + jpgWriteMs}ms"
                                 },
                                 onFailure = { err -> parts += "JPEG err: ${err.message}" },
@@ -1070,6 +1218,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         settings = currentSettings,
                         activeLut = _studioState.value.activeCubeLut,
                         quality = 97,
+                        onNightProgress = { idx, total ->
+                            _studioState.update {
+                                it.copy(processingLabel = "Night AI · tile $idx/$total…")
+                            }
+                        },
                     )
                     jpgRes.fold(
                         onSuccess = { j ->
@@ -1333,6 +1486,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        NightOnnxDenoiser.releaseSession()
         portraitProcessor.release()
         cameraController.release()
         super.onCleared()

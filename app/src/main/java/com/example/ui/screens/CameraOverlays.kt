@@ -29,8 +29,11 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -38,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -76,6 +80,7 @@ enum class CameraTopPanel {
     TONEMAP,
     EXPOSURE,
     PHOTO_TOOLS,
+    SPEKTRA,
 }
 
 @Composable
@@ -540,6 +545,13 @@ private fun LookStyleDragPad(
 fun NoiseReductionOverlay(
     settings: SensorSettings,
     activeIso: Int,
+    nightModelReady: Boolean,
+    nightDownloadProgress: Float?,
+    nightDownloadLabel: String,
+    onToggleNightMode: (Boolean) -> Unit,
+    onDownloadNightModel: () -> Unit,
+    onCancelNightDownload: () -> Unit,
+    onImportNightModel: () -> Unit,
     onUpdateNoiseReduction: (
         temporalOn: Boolean,
         temporalAmt: Float,
@@ -603,6 +615,123 @@ fun NoiseReductionOverlay(
                         tint = Color.White,
                         modifier = Modifier.size(20.dp),
                     )
+                }
+            }
+
+            // Optional Night AI RAW Denoiser toggle (user-imported RawNIND model_bayer.onnx)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (settings.nightModeEnabled) CameraYellow.copy(alpha = 0.14f) else Color(0xFF1C1C20),
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.nightModeEnabled) CameraYellow.copy(alpha = 0.55f) else Color(0x26FFFFFF),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.NightsStay,
+                            contentDescription = null,
+                            tint = if (settings.nightModeEnabled) CameraYellow else Color(0xFFB0B0B6),
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Night",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (settings.nightModeEnabled) CameraYellow else Color.White,
+                            )
+                            Text(
+                                text = when {
+                                    nightDownloadProgress != null -> nightDownloadLabel.ifBlank { "Downloading…" }
+                                    nightModelReady -> {
+                                        val sizeStr = com.example.raw.NightOnnxDenoiser.formatFileSize(settings.nightModelSizeBytes)
+                                        "AI RAW denoiser · Ready ($sizeStr)"
+                                    }
+                                    else -> "AI RAW denoiser · 31 MB one-time download"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = if (nightDownloadProgress != null) CameraYellow else Color(0xFFA0A0A8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (nightDownloadProgress != null) {
+                            Surface(
+                                onClick = onCancelNightDownload,
+                                shape = RoundedCornerShape(50),
+                                color = Color(0x28FFFFFF),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("nr_cancel_night_download_button"),
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        } else if (!nightModelReady) {
+                            Surface(
+                                onClick = onDownloadNightModel,
+                                shape = RoundedCornerShape(50),
+                                color = CameraYellow,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("nr_download_night_model_button"),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Download,
+                                        contentDescription = "Download Night model",
+                                        tint = Color.Black,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = "Get",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                        color = Color.Black,
+                                    )
+                                }
+                            }
+                        }
+                        Switch(
+                            checked = settings.nightModeEnabled,
+                            onCheckedChange = onToggleNightMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.Black,
+                                checkedTrackColor = CameraYellow,
+                                uncheckedThumbColor = Color(0xFFB0B0B6),
+                                uncheckedTrackColor = Color(0xFF2C2C2E),
+                            ),
+                            modifier = Modifier.testTag("night_mode_switch"),
+                        )
+                    }
+                    if (nightDownloadProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { nightDownloadProgress.coerceIn(0f, 1f) },
+                            color = CameraYellow,
+                            trackColor = Color(0x28FFFFFF),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp, end = 10.dp, bottom = 8.dp)
+                                .height(3.dp),
+                        )
+                    }
                 }
             }
 
@@ -784,7 +913,7 @@ fun ToneMapOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(end = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ToneMapperMode.CAMERA_PRIMARY.forEach { mode ->
                     val selected = activeMode == mode || (mode == ToneMapperMode.AGX && activeMode == ToneMapperMode.AGX_PUNCHY)
@@ -801,8 +930,8 @@ fun ToneMapOverlay(
                             .testTag("tonemap_option_${mode.name.lowercase()}"),
                     ) {
                         Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -811,27 +940,31 @@ fun ToneMapOverlay(
                             ) {
                                 Text(
                                     text = mode.label,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                    ),
                                     color = if (selected) CameraYellow else Color.White,
+                                    maxLines = 1,
                                 )
                                 Box(
                                     modifier = Modifier
-                                        .size(10.dp)
+                                        .size(8.dp)
                                         .clip(CircleShape)
                                         .background(if (selected) CameraYellow else Color(0x33FFFFFF)),
                                 )
                             }
                             ToneCurveGlyph(
-                                isAces = mode == ToneMapperMode.ACES_FILMIC,
+                                mode = mode,
                                 color = if (selected) CameraYellow else Color(0xFFB0B0B6),
                             )
                             Text(
-                                text = if (mode == ToneMapperMode.ACES_FILMIC) {
-                                    "Filmic AP1 contrast & deep shadows"
-                                } else {
-                                    "Natural highlight roll-off & skin"
+                                text = when (mode) {
+                                    ToneMapperMode.ACES_FILMIC -> "Filmic AP1 contrast"
+                                    ToneMapperMode.LINEAR -> "Rec.709 only (lighter)"
+                                    else -> "Soft highlight roll-off"
                                 },
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 color = Color(0xFFA0A0A8),
                                 maxLines = 2,
                             )
@@ -845,13 +978,13 @@ fun ToneMapOverlay(
 
 @Composable
 private fun ToneCurveGlyph(
-    isAces: Boolean,
+    mode: ToneMapperMode,
     color: Color,
 ) {
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp),
+            .height(26.dp),
     ) {
         val w = size.width
         val h = size.height
@@ -859,10 +992,10 @@ private fun ToneCurveGlyph(
         drawLine(Color(0x22FFFFFF), Offset(0f, h - 1f), Offset(w, h - 1f), 1.dp.toPx())
         val path = Path().apply {
             moveTo(0f, h - 2f)
-            if (isAces) {
-                cubicTo(w * 0.25f, h - 2f, w * 0.42f, h * 0.08f, w, 3f)
-            } else {
-                cubicTo(w * 0.30f, h * 0.90f, w * 0.56f, h * 0.22f, w, 5f)
+            when (mode) {
+                ToneMapperMode.ACES_FILMIC -> cubicTo(w * 0.25f, h - 2f, w * 0.42f, h * 0.08f, w, 3f)
+                ToneMapperMode.LINEAR -> lineTo(w, 3f)
+                else -> cubicTo(w * 0.30f, h * 0.90f, w * 0.56f, h * 0.22f, w, 5f)
             }
         }
         drawPath(path, color = color, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))

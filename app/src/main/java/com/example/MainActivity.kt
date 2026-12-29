@@ -66,6 +66,9 @@ class MainActivity : ComponentActivity() {
                 val portraitCaptureResult by viewModel.portraitCaptureResult.collectAsStateWithLifecycle()
                 val portraitExporting by viewModel.portraitExporting.collectAsStateWithLifecycle()
                 val portraitReviewMessage by viewModel.portraitReviewMessage.collectAsStateWithLifecycle()
+                val nightModelReady by viewModel.nightModelReady.collectAsStateWithLifecycle()
+                val nightDownloadProgress by viewModel.nightDownloadProgress.collectAsStateWithLifecycle()
+                val nightDownloadLabel by viewModel.nightDownloadLabel.collectAsStateWithLifecycle()
                 val volTrigger by volumeShutterTrigger
 
                 var hasCameraPermission by remember {
@@ -95,6 +98,12 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.OpenDocument(),
                 ) { uri ->
                     if (uri != null) viewModel.importCubeLut(uri)
+                }
+
+                val nightModelPicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument(),
+                ) { uri ->
+                    if (uri != null) viewModel.importNightModel(uri)
                 }
 
                 when (currentScreen) {
@@ -163,6 +172,18 @@ class MainActivity : ComponentActivity() {
                         onSelectPortraitBokehStyle = { viewModel.setPortraitBokehStyle(it) },
                         onSetPortraitFocusPoint = { nx, ny -> viewModel.setPortraitFocusPoint(nx, ny) },
                         onShutterPortrait = { useHw, bmp -> viewModel.capturePortrait(useHw, bmp) },
+                        nightModelReady = nightModelReady,
+                        nightDownloadProgress = nightDownloadProgress,
+                        nightDownloadLabel = nightDownloadLabel,
+                        onToggleNightMode = { viewModel.setNightModeEnabled(it) },
+                        onDownloadNightModel = { viewModel.downloadNightModel() },
+                        onCancelNightDownload = { viewModel.cancelNightDownload() },
+                        onImportNightModel = { nightModelPicker.launch(arrayOf("*/*")) },
+                        onUpdateSpektraLook = { look, s -> viewModel.updateSpektraLook(look, s) },
+                        onUpdateSpektraGrain = { i, s, sz -> viewModel.updateSpektraGrain(i, s, sz) },
+                        onUpdateSpektraHalation = { i, sc -> viewModel.updateSpektraHalation(i, sc) },
+                        onUpdateSpektraBloom = { g, m -> viewModel.updateSpektraBloom(g, m) },
+                        onResetSpektra = { viewModel.resetSpektra() },
                     )
 
                     AppScreen.STUDIO -> PreviewStudioScreen(
@@ -225,6 +246,14 @@ class MainActivity : ComponentActivity() {
                             viewModel.refreshDeviceCapabilities()
                             viewModel.navigateTo(AppScreen.VENDOR_INSPECTOR)
                         },
+                        nightModelReady = nightModelReady,
+                        nightDownloadProgress = nightDownloadProgress,
+                        nightDownloadLabel = nightDownloadLabel,
+                        onToggleNightMode = { viewModel.setNightModeEnabled(it) },
+                        onDownloadNightModel = { viewModel.downloadNightModel() },
+                        onCancelNightDownload = { viewModel.cancelNightDownload() },
+                        onImportNightModel = { nightModelPicker.launch(arrayOf("*/*")) },
+                        onRemoveNightModel = { viewModel.removeNightModel() },
                     )
 
                     AppScreen.VENDOR_INSPECTOR -> VendorInspectorScreen(

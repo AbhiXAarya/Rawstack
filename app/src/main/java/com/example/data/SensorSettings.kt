@@ -185,11 +185,98 @@ enum class ToneMapperMode(val id: Int, val label: String, val shortLabel: String
     AGX_PUNCHY(1, "AgX Punchy", "AgX+", "AgX with deeper toe contrast and vivid midtone separation"),
     ACES_FILMIC(2, "ACES", "ACES", "Stephen Hill AP1 RRT+ODT cinema curve for wide dynamic range"),
     DCP_CURVE(3, "DCP Curve", "DCP", "Applies loaded Adobe .dcp ColorMatrix & ProfileToneCurve"),
-    LINEAR(4, "Linear", "LIN", "Direct linear-to-sRGB OETF with minimal roll-off"),
+    LINEAR(4, "Neutral", "NEU", "Direct Rec.709 OETF without AgX or ACES curve"),
     ;
 
     companion object {
-        val CAMERA_PRIMARY = listOf(AGX, ACES_FILMIC)
+        val CAMERA_PRIMARY = listOf(AGX, ACES_FILMIC, LINEAR)
+    }
+}
+
+/**
+ * Lightweight mathematical film-stock response models inspired by Spektrafilm
+ * negative/print emulsion behavior (zero `.cube` LUT files).
+ * Applied strictly after `RAW → Rec.709 → (AgX | ACES | Neutral)`.
+ */
+enum class SpektraFilmLook(
+    val id: Int,
+    val label: String,
+    val shortLabel: String,
+    val swatchStartHex: Long,
+    val swatchEndHex: Long,
+    val toeLift: Float,
+    val shoulderRolloff: Float,
+    val contrast: Float,
+    val saturation: Float,
+    val shadowR: Float,
+    val shadowG: Float,
+    val shadowB: Float,
+    val highR: Float,
+    val highG: Float,
+    val highB: Float,
+    val mono: Boolean = false,
+) {
+    NONE(
+        id = 0, label = "None", shortLabel = "Off",
+        swatchStartHex = 0xFF2B2B30, swatchEndHex = 0xFF1A1A1F,
+        toeLift = 0f, shoulderRolloff = 0f, contrast = 0f, saturation = 1f,
+        shadowR = 0f, shadowG = 0f, shadowB = 0f,
+        highR = 0f, highG = 0f, highB = 0f,
+    ),
+    VISION3_500T(
+        id = 1, label = "Vision3 500T", shortLabel = "500T",
+        swatchStartHex = 0xFF1E4C6E, swatchEndHex = 0xFFD98B4E,
+        toeLift = 0.025f, shoulderRolloff = 0.16f, contrast = 0.24f, saturation = 0.96f,
+        shadowR = -0.025f, shadowG = 0.008f, shadowB = 0.042f,
+        highR = 0.032f, highG = 0.012f, highB = -0.024f,
+    ),
+    VISION3_250D(
+        id = 2, label = "Vision3 250D", shortLabel = "250D",
+        swatchStartHex = 0xFF2D5E57, swatchEndHex = 0xFFE5B36A,
+        toeLift = 0.018f, shoulderRolloff = 0.14f, contrast = 0.20f, saturation = 1.04f,
+        shadowR = -0.010f, shadowG = 0.012f, shadowB = 0.014f,
+        highR = 0.028f, highG = 0.016f, highB = -0.018f,
+    ),
+    PORTRA_400(
+        id = 3, label = "Portra 400", shortLabel = "Portra",
+        swatchStartHex = 0xFF8E7B70, swatchEndHex = 0xFFF0C4A2,
+        toeLift = 0.032f, shoulderRolloff = 0.20f, contrast = 0.10f, saturation = 0.90f,
+        shadowR = 0.012f, shadowG = 0.008f, shadowB = 0.018f,
+        highR = 0.036f, highG = 0.018f, highB = -0.016f,
+    ),
+    EKTAR_100(
+        id = 4, label = "Ektar 100", shortLabel = "Ektar",
+        swatchStartHex = 0xFF1F3E7A, swatchEndHex = 0xFFD94A38,
+        toeLift = 0.005f, shoulderRolloff = 0.10f, contrast = 0.34f, saturation = 1.24f,
+        shadowR = -0.012f, shadowG = -0.004f, shadowB = 0.024f,
+        highR = 0.024f, highG = 0.004f, highB = -0.016f,
+    ),
+    PROVIA_100F(
+        id = 5, label = "Provia 100F", shortLabel = "Provia",
+        swatchStartHex = 0xFF28558F, swatchEndHex = 0xFF88C8E8,
+        toeLift = 0.000f, shoulderRolloff = 0.08f, contrast = 0.30f, saturation = 1.12f,
+        shadowR = -0.018f, shadowG = -0.002f, shadowB = 0.028f,
+        highR = -0.004f, highG = 0.006f, highB = 0.018f,
+    ),
+    CINESTILL_800T(
+        id = 6, label = "CineStill 800T", shortLabel = "800T",
+        swatchStartHex = 0xFF0E4A66, swatchEndHex = 0xFFFF6842,
+        toeLift = 0.022f, shoulderRolloff = 0.15f, contrast = 0.28f, saturation = 1.06f,
+        shadowR = -0.036f, shadowG = 0.014f, shadowB = 0.052f,
+        highR = 0.048f, highG = 0.010f, highB = -0.028f,
+    ),
+    HP5_BW(
+        id = 7, label = "HP5 Plus", shortLabel = "HP5",
+        swatchStartHex = 0xFF1E1E20, swatchEndHex = 0xFFD2D2D4,
+        toeLift = 0.024f, shoulderRolloff = 0.16f, contrast = 0.26f, saturation = 0.0f,
+        shadowR = 0f, shadowG = 0f, shadowB = 0f,
+        highR = 0f, highG = 0f, highB = 0f,
+        mono = true,
+    ),
+    ;
+
+    companion object {
+        fun fromId(id: Int): SpektraFilmLook = entries.firstOrNull { it.id == id } ?: NONE
     }
 }
 
@@ -327,6 +414,20 @@ data class SensorSettings(
     val portraitBokehStyle: BokehStyle = BokehStyle.CIRCLE,
     val portraitFocusX: Float = 0.5f,
     val portraitFocusY: Float = 0.45f,
+    // Optional Night AI RAW Denoiser (user-imported RawNIND model_bayer.onnx)
+    val nightModeEnabled: Boolean = false,
+    val nightModelName: String = "",
+    val nightModelSizeBytes: Long = 0L,
+    // Lightweight Spektra film emulation (Photo mode — JPEG + live GPU preview; DNG stays untouched)
+    val spektraFilmLook: SpektraFilmLook = SpektraFilmLook.NONE,
+    val spektraLookStrength: Float = 0.85f,    // 0.0 .. 1.0
+    val spektraGrainIntensity: Float = 0f,     // 0.0 .. 1.0
+    val spektraGrainSaturation: Float = 0.25f, // 0.0 (mono silver) .. 1.0 (dye-cloud chroma)
+    val spektraGrainSize: Float = 1.0f,        // 0.5 (fine) .. 2.5 (coarse)
+    val spektraHalationIntensity: Float = 0f,  // 0.0 .. 1.0
+    val spektraHalationScale: Float = 1.2f,    // 0.5 .. 2.5 scatter radius multiplier
+    val spektraGlimmerglass: Float = 0f,       // 0.0 .. 1.0 specular pearlescent bloom
+    val spektraMist: Float = 0f,               // 0.0 .. 1.0 atmospheric highlight veil + lift
 ) {
     val manualBlackLevels: FloatArray
         get() = floatArrayOf(

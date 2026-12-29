@@ -24,14 +24,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -74,6 +77,14 @@ fun SettingsScreen(
     onPickDcp: () -> Unit,
     onPickCubeLut: () -> Unit,
     onInspectVendorKeys: () -> Unit,
+    nightModelReady: Boolean,
+    nightDownloadProgress: Float?,
+    nightDownloadLabel: String,
+    onToggleNightMode: (Boolean) -> Unit,
+    onDownloadNightModel: () -> Unit,
+    onCancelNightDownload: () -> Unit,
+    onImportNightModel: () -> Unit,
+    onRemoveNightModel: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
 
@@ -411,6 +422,97 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f).testTag("settings_pick_cube_button"),
                     ) {
                         Text(if (activeLutName.isBlank()) "Load .cube" else "LUT: $activeLutName", maxLines = 1)
+                    }
+                }
+            }
+
+            // 6. Night (Optional AI RAW Denoiser)
+            SettingsCard(
+                title = "Night",
+                subtitle = "Optional tiled RawNIND AI denoiser (model_bayer.onnx · ~31.1 MB · GPL-3.0)",
+                icon = { Icon(Icons.Outlined.NightsStay, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Night Mode (Export AI Denoise)",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = if (nightModelReady) {
+                                val sizeStr = com.example.raw.NightOnnxDenoiser.formatFileSize(settings.nightModelSizeBytes)
+                                "Installed: ${settings.nightModelName.ifBlank { "model_bayer.onnx" }} ($sizeStr)"
+                            } else {
+                                "No model imported — uses fast Mali-G610 GPU ISP"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (nightModelReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.nightModeEnabled,
+                        onCheckedChange = onToggleNightMode,
+                        modifier = Modifier.testTag("settings_night_toggle"),
+                    )
+                }
+                if (nightDownloadProgress != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { nightDownloadProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = nightDownloadLabel.ifBlank { "Downloading model_bayer.onnx…" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            OutlinedButton(
+                                onClick = onCancelNightDownload,
+                                modifier = Modifier.testTag("settings_cancel_night_download"),
+                            ) {
+                                Text("Cancel")
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onDownloadNightModel,
+                            modifier = Modifier.weight(1f).testTag("settings_download_night_model"),
+                        ) {
+                            Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (nightModelReady) "Re-download" else "Download (31 MB)")
+                        }
+                        OutlinedButton(
+                            onClick = onImportNightModel,
+                            modifier = Modifier.testTag("settings_import_night_model"),
+                        ) {
+                            Icon(Icons.Outlined.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Import")
+                        }
+                    }
+                    if (nightModelReady) {
+                        OutlinedButton(
+                            onClick = onRemoveNightModel,
+                            modifier = Modifier.fillMaxWidth().testTag("settings_remove_night_model"),
+                        ) {
+                            Text("Remove Installed Model")
+                        }
                     }
                 }
             }

@@ -44,6 +44,16 @@ data class LiveRawPreviewParams(
     val splitRatio: Float = 0f, // 0f = full graded, 0.01..0.99 = split compare divider
     val lookContrast: Float = 0f,
     val lookSaturation: Float = 0f,
+    val spektraLookId: Int = 0,
+    val spektraLookStrength: Float = 0.85f,
+    val spektraBypassLut: Boolean = false,
+    val spektraGrainIntensity: Float = 0f,
+    val spektraGrainSaturation: Float = 0.25f,
+    val spektraGrainSize: Float = 1.0f,
+    val spektraHalationIntensity: Float = 0f,
+    val spektraHalationScale: Float = 1.2f,
+    val spektraGlimmerglass: Float = 0f,
+    val spektraMist: Float = 0f,
 )
 
 /**
@@ -121,6 +131,16 @@ class LiveRawGlRenderer(
     private var uSplitRatio = -1
     private var uContrast = -1
     private var uSaturation = -1
+    private var uSpektraLookId = -1
+    private var uSpektraLookStrength = -1
+    private var uSpektraBypassLut = -1
+    private var uGrainIntensity = -1
+    private var uGrainSat = -1
+    private var uGrainSize = -1
+    private var uHalationIntensity = -1
+    private var uHalationScale = -1
+    private var uGlimmerglass = -1
+    private var uMist = -1
 
     fun submitRawFrame(packet: LiveRawFramePacket) {
         pendingRaw = packet
@@ -253,6 +273,16 @@ class LiveRawGlRenderer(
         GLES30.glUniform1f(uSplitRatio, p.splitRatio)
         GLES30.glUniform1f(uContrast, p.lookContrast.coerceIn(-1f, 1f))
         GLES30.glUniform1f(uSaturation, p.lookSaturation.coerceIn(-1f, 1f))
+        GLES30.glUniform1i(uSpektraLookId, p.spektraLookId)
+        GLES30.glUniform1f(uSpektraLookStrength, p.spektraLookStrength.coerceIn(0f, 1f))
+        GLES30.glUniform1i(uSpektraBypassLut, if (p.spektraBypassLut) 1 else 0)
+        GLES30.glUniform1f(uGrainIntensity, p.spektraGrainIntensity.coerceIn(0f, 1f))
+        GLES30.glUniform1f(uGrainSat, p.spektraGrainSaturation.coerceIn(0f, 1f))
+        GLES30.glUniform1f(uGrainSize, p.spektraGrainSize.coerceIn(0.5f, 2.5f))
+        GLES30.glUniform1f(uHalationIntensity, p.spektraHalationIntensity.coerceIn(0f, 1f))
+        GLES30.glUniform1f(uHalationScale, p.spektraHalationScale.coerceIn(0.5f, 2.5f))
+        GLES30.glUniform1f(uGlimmerglass, p.spektraGlimmerglass.coerceIn(0f, 1f))
+        GLES30.glUniform1f(uMist, p.spektraMist.coerceIn(0f, 1f))
 
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
@@ -343,6 +373,16 @@ class LiveRawGlRenderer(
         uSplitRatio = GLES30.glGetUniformLocation(program, "uSplitRatio")
         uContrast = GLES30.glGetUniformLocation(program, "uContrast")
         uSaturation = GLES30.glGetUniformLocation(program, "uSaturation")
+        uSpektraLookId = GLES30.glGetUniformLocation(program, "uSpektraLookId")
+        uSpektraLookStrength = GLES30.glGetUniformLocation(program, "uSpektraLookStrength")
+        uSpektraBypassLut = GLES30.glGetUniformLocation(program, "uSpektraBypassLut")
+        uGrainIntensity = GLES30.glGetUniformLocation(program, "uGrainIntensity")
+        uGrainSat = GLES30.glGetUniformLocation(program, "uGrainSat")
+        uGrainSize = GLES30.glGetUniformLocation(program, "uGrainSize")
+        uHalationIntensity = GLES30.glGetUniformLocation(program, "uHalationIntensity")
+        uHalationScale = GLES30.glGetUniformLocation(program, "uHalationScale")
+        uGlimmerglass = GLES30.glGetUniformLocation(program, "uGlimmerglass")
+        uMist = GLES30.glGetUniformLocation(program, "uMist")
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -438,6 +478,16 @@ uniform int uBypassLook;
 uniform float uSplitRatio;
 uniform float uContrast;
 uniform float uSaturation;
+uniform int uSpektraLookId;
+uniform float uSpektraLookStrength;
+uniform int uSpektraBypassLut;
+uniform float uGrainIntensity;
+uniform float uGrainSat;
+uniform float uGrainSize;
+uniform float uHalationIntensity;
+uniform float uHalationScale;
+uniform float uGlimmerglass;
+uniform float uMist;
 
 int cfaIdx(ivec2 p) {
     int phase = ((p.y & 1) << 1) | (p.x & 1);
@@ -608,21 +658,23 @@ void main() {
                     : clamp(recLin, 0.0, 1.0);
         displayRgb = linearToRec709(mapped);
 
-        // Universal punchy vivid Rec.709 polish (matches JpegExporter 1:1)
-        vec3 pc = clamp(displayRgb, 0.0, 1.0);
-        vec3 ps = pc * pc * (3.0 - 2.0 * pc);
-        displayRgb = mix(pc, ps, 0.18);
-        float mxC = max(displayRgb.r, max(displayRgb.g, displayRgb.b));
-        float mnC = min(displayRgb.r, min(displayRgb.g, displayRgb.b));
-        float satC = mxC - mnC;
-        float skinMask = (displayRgb.r > displayRgb.g && displayRgb.g > displayRgb.b && (displayRgb.r - displayRgb.b) > 0.02)
-            ? clamp(((displayRgb.r - displayRgb.b) - 0.02) / 0.30, 0.0, 1.0)
-            : 0.0;
-        float vibAmt = 0.22 * clamp(1.0 - satC, 0.0, 1.0) * (1.0 - 0.45 * skinMask);
-        float yVib = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
-        displayRgb = clamp(mix(vec3(yVib), displayRgb, 1.0 + vibAmt), 0.0, 1.0);
+        // Universal punchy vivid Rec.709 polish (skipped in Neutral mode for pure RAW -> Rec.709)
+        if (uToneMapper != 4) {
+            vec3 pc = clamp(displayRgb, 0.0, 1.0);
+            vec3 ps = pc * pc * (3.0 - 2.0 * pc);
+            displayRgb = mix(pc, ps, 0.18);
+            float mxC = max(displayRgb.r, max(displayRgb.g, displayRgb.b));
+            float mnC = min(displayRgb.r, min(displayRgb.g, displayRgb.b));
+            float satC = mxC - mnC;
+            float skinMask = (displayRgb.r > displayRgb.g && displayRgb.g > displayRgb.b && (displayRgb.r - displayRgb.b) > 0.02)
+                ? clamp(((displayRgb.r - displayRgb.b) - 0.02) / 0.30, 0.0, 1.0)
+                : 0.0;
+            float vibAmt = 0.22 * clamp(1.0 - satC, 0.0, 1.0) * (1.0 - 0.45 * skinMask);
+            float yVib = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
+            displayRgb = clamp(mix(vec3(yVib), displayRgb, 1.0 + vibAmt), 0.0, 1.0);
+        }
 
-        if (uHasLut == 1 && uLutStrength > 0.001) {
+        if (uSpektraBypassLut == 0 && uHasLut == 1 && uLutStrength > 0.001) {
             vec3 span = max(uLutMax - uLutMin, vec3(0.0001));
             vec3 coord = clamp((displayRgb - uLutMin) / span, 0.0, 1.0);
             float scale = (uLutSize - 1.0) / uLutSize;
@@ -636,6 +688,113 @@ void main() {
         displayRgb = clamp((displayRgb - 0.5) * cGain + 0.5, 0.0, 1.0);
         float y709 = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
         displayRgb = clamp(mix(vec3(y709), displayRgb, 1.0 + uSaturation), 0.0, 1.0);
+
+        // Native mathematical Spektra Film Look (applied after RAW->Rec.709->AgX/ACES/Neutral, zero LUTs)
+        if (uSpektraLookId > 0 && uSpektraLookStrength > 0.001) {
+            float toe = 0.0; float shRoll = 0.0; float con = 0.0; float sat = 1.0;
+            vec3 shT = vec3(0.0); vec3 hiT = vec3(0.0); bool isMono = false;
+            if (uSpektraLookId == 1) { // Vision3 500T
+                toe = 0.025; shRoll = 0.16; con = 0.24; sat = 0.96;
+                shT = vec3(-0.025, 0.008, 0.042); hiT = vec3(0.032, 0.012, -0.024);
+            } else if (uSpektraLookId == 2) { // Vision3 250D
+                toe = 0.018; shRoll = 0.14; con = 0.20; sat = 1.04;
+                shT = vec3(-0.010, 0.012, 0.014); hiT = vec3(0.028, 0.016, -0.018);
+            } else if (uSpektraLookId == 3) { // Portra 400
+                toe = 0.032; shRoll = 0.20; con = 0.10; sat = 0.90;
+                shT = vec3(0.012, 0.008, 0.018); hiT = vec3(0.036, 0.018, -0.016);
+            } else if (uSpektraLookId == 4) { // Ektar 100
+                toe = 0.005; shRoll = 0.10; con = 0.34; sat = 1.24;
+                shT = vec3(-0.012, -0.004, 0.024); hiT = vec3(0.024, 0.004, -0.016);
+            } else if (uSpektraLookId == 5) { // Provia 100F
+                toe = 0.000; shRoll = 0.08; con = 0.30; sat = 1.12;
+                shT = vec3(-0.018, -0.002, 0.028); hiT = vec3(-0.004, 0.006, 0.018);
+            } else if (uSpektraLookId == 6) { // CineStill 800T
+                toe = 0.022; shRoll = 0.15; con = 0.28; sat = 1.06;
+                shT = vec3(-0.036, 0.014, 0.052); hiT = vec3(0.048, 0.010, -0.028);
+            } else if (uSpektraLookId == 7) { // HP5 Plus B&W
+                toe = 0.024; shRoll = 0.16; con = 0.26; sat = 0.0; isMono = true;
+            }
+            vec3 film = displayRgb;
+            if (isMono) {
+                float ml = clamp(dot(film, vec3(0.38, 0.48, 0.14)), 0.0, 1.0);
+                film = vec3(ml);
+            }
+            vec3 fc = clamp(film, 0.0, 1.0);
+            vec3 fs = fc * fc * (3.0 - 2.0 * fc);
+            vec3 fCon = mix(fc, fs, con);
+            vec3 fRoll = fCon * (1.0 - shRoll * fCon * fCon);
+            float fSpan = max(0.5, 1.0 - shRoll);
+            film = clamp(toe + clamp(fRoll / fSpan, 0.0, 1.0) * (1.0 - toe), 0.0, 1.0);
+            if (!isMono) {
+                float fl = dot(film, vec3(0.2126, 0.7152, 0.0722));
+                film = clamp(film + shT * ((1.0 - fl) * (1.0 - fl)) + hiT * (fl * fl), 0.0, 1.0);
+                float fl2 = dot(film, vec3(0.2126, 0.7152, 0.0722));
+                film = clamp(mix(vec3(fl2), film, sat), 0.0, 1.0);
+            }
+            displayRgb = mix(displayRgb, film, uSpektraLookStrength);
+        }
+
+        // Lightweight live Spektra optical effects (skipped completely when all 0)
+        if (uHalationIntensity > 0.001 || uGlimmerglass > 0.001 || uMist > 0.001) {
+            float rad = max(3.0, 9.0 * uHalationScale);
+            float bRad = 12.0;
+            vec2 offs[8];
+            offs[0] = vec2( 1.0,  0.0);
+            offs[1] = vec2(-1.0,  0.0);
+            offs[2] = vec2( 0.0,  1.0);
+            offs[3] = vec2( 0.0, -1.0);
+            offs[4] = vec2( 0.707,  0.707);
+            offs[5] = vec2(-0.707,  0.707);
+            offs[6] = vec2( 0.707, -0.707);
+            offs[7] = vec2(-0.707, -0.707);
+
+            float halAcc = 0.0;
+            vec3 glimAcc = vec3(0.0);
+            vec3 mistAcc = vec3(0.0);
+            for (int i = 0; i < 8; i++) {
+                if (uHalationIntensity > 0.001) {
+                    vec3 sH = highlightSafeWbRec709(demosaicLinear(px + ivec2(offs[i] * rad))) * uExposureGain;
+                    float lH = dot(sH, vec3(0.2126, 0.7152, 0.0722));
+                    float sp = max(lH, sH.r * 0.96);
+                    float mH = smoothstep(0.62, 0.98, sp);
+                    halAcc += mH * mH;
+                }
+                if (uGlimmerglass > 0.001 || uMist > 0.001) {
+                    vec3 sB = linearToRec709(clamp(highlightSafeWbRec709(demosaicLinear(px + ivec2(offs[i] * bRad))) * uExposureGain, 0.0, 1.0));
+                    float lB = dot(sB, vec3(0.2126, 0.7152, 0.0722));
+                    float mG = smoothstep(0.60, 0.98, lB);
+                    glimAcc += sB * (mG * mG);
+                    mistAcc += sB * smoothstep(0.32, 0.95, lB);
+                }
+            }
+            if (uHalationIntensity > 0.001) {
+                float hVal = (halAcc * 0.125) * uHalationIntensity * 0.95;
+                vec3 hTint = clamp(vec3(hVal, hVal * 0.33, hVal * 0.06), 0.0, 1.0);
+                displayRgb = 1.0 - (1.0 - displayRgb) * (1.0 - hTint);
+            }
+            if (uGlimmerglass > 0.001) {
+                vec3 gTint = clamp((glimAcc * 0.125) * uGlimmerglass * 0.65 * vec3(1.02, 1.0, 0.96), 0.0, 1.0);
+                displayRgb = 1.0 - (1.0 - displayRgb) * (1.0 - gTint);
+            }
+            if (uMist > 0.001) {
+                float mLift = uMist * 0.032;
+                displayRgb = displayRgb * (1.0 - mLift) + mLift;
+                vec3 mTint = clamp((mistAcc * 0.125) * uMist * 0.50, 0.0, 1.0);
+                displayRgb = 1.0 - (1.0 - displayRgb) * (1.0 - mTint);
+            }
+        }
+        if (uGrainIntensity > 0.001) {
+            float cell = max(1.0, uGrainSize * 1.4);
+            vec2 gp = floor(gl_FragCoord.xy / cell);
+            float nM = fract(sin(dot(gp, vec2(12.9898, 78.233))) * 43758.5453) * 2.0 - 1.0;
+            float nR = fract(sin(dot(gp + vec2(17.1, 3.7), vec2(39.346, 11.135))) * 24634.6345) * 2.0 - 1.0;
+            float nG = fract(sin(dot(gp + vec2(5.3, 29.4), vec2(73.156, 52.235))) * 35791.1357) * 2.0 - 1.0;
+            float nB = fract(sin(dot(gp + vec2(41.7, 13.9), vec2(21.734, 88.421))) * 51827.9137) * 2.0 - 1.0;
+            float lG = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
+            float env = clamp(0.28 + 0.72 * (4.0 * lG * (1.0 - lG)), 0.0, 1.0) * (1.0 - 0.55 * smoothstep(0.75, 1.0, lG));
+            vec3 grainVec = mix(vec3(nM), vec3(nR, nG, nB), uGrainSat);
+            displayRgb = clamp(displayRgb + grainVec * (uGrainIntensity * 0.085 * env), 0.0, 1.0);
+        }
     }
 
     // Highlight Zebra Clipping warning (diagonal red/yellow hatch on clipped highlights)

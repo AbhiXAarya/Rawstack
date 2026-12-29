@@ -77,6 +77,18 @@ class SensorSettingsRepository(private val context: Context) {
         val LOOK_SATURATION = floatPreferencesKey("look_saturation")
         val PORTRAIT_APERTURE = floatPreferencesKey("portrait_aperture_fstop")
         val PORTRAIT_BOKEH_STYLE = stringPreferencesKey("portrait_bokeh_style")
+        val NIGHT_MODE_ENABLED = booleanPreferencesKey("night_mode_enabled")
+        val NIGHT_MODEL_NAME = stringPreferencesKey("night_model_name")
+        val NIGHT_MODEL_SIZE = longPreferencesKey("night_model_size_bytes")
+        val SPEKTRA_FILM_LOOK = stringPreferencesKey("spektra_film_look")
+        val SPEKTRA_LOOK_STRENGTH = floatPreferencesKey("spektra_look_strength")
+        val SPEKTRA_GRAIN_INTENSITY = floatPreferencesKey("spektra_grain_intensity")
+        val SPEKTRA_GRAIN_SAT = floatPreferencesKey("spektra_grain_saturation")
+        val SPEKTRA_GRAIN_SIZE = floatPreferencesKey("spektra_grain_size")
+        val SPEKTRA_HALATION_INTENSITY = floatPreferencesKey("spektra_halation_intensity")
+        val SPEKTRA_HALATION_SCALE = floatPreferencesKey("spektra_halation_scale")
+        val SPEKTRA_GLIMMERGLASS = floatPreferencesKey("spektra_glimmerglass")
+        val SPEKTRA_MIST = floatPreferencesKey("spektra_mist")
     }
 
     val settingsFlow: Flow<SensorSettings> = context.sensorSettingsDataStore.data
@@ -168,6 +180,20 @@ class SensorSettingsRepository(private val context: Context) {
                 portraitBokehStyle = runCatching {
                     BokehStyle.valueOf(prefs[Keys.PORTRAIT_BOKEH_STYLE] ?: BokehStyle.CIRCLE.name)
                 }.getOrDefault(BokehStyle.CIRCLE),
+                nightModeEnabled = prefs[Keys.NIGHT_MODE_ENABLED] ?: false,
+                nightModelName = prefs[Keys.NIGHT_MODEL_NAME] ?: "",
+                nightModelSizeBytes = prefs[Keys.NIGHT_MODEL_SIZE] ?: 0L,
+                spektraFilmLook = runCatching {
+                    SpektraFilmLook.valueOf(prefs[Keys.SPEKTRA_FILM_LOOK] ?: SpektraFilmLook.NONE.name)
+                }.getOrDefault(SpektraFilmLook.NONE),
+                spektraLookStrength = (prefs[Keys.SPEKTRA_LOOK_STRENGTH] ?: 0.85f).coerceIn(0f, 1f),
+                spektraGrainIntensity = (prefs[Keys.SPEKTRA_GRAIN_INTENSITY] ?: 0f).coerceIn(0f, 1f),
+                spektraGrainSaturation = (prefs[Keys.SPEKTRA_GRAIN_SAT] ?: 0.25f).coerceIn(0f, 1f),
+                spektraGrainSize = (prefs[Keys.SPEKTRA_GRAIN_SIZE] ?: 1.0f).coerceIn(0.5f, 2.5f),
+                spektraHalationIntensity = (prefs[Keys.SPEKTRA_HALATION_INTENSITY] ?: 0f).coerceIn(0f, 1f),
+                spektraHalationScale = (prefs[Keys.SPEKTRA_HALATION_SCALE] ?: 1.2f).coerceIn(0.5f, 2.5f),
+                spektraGlimmerglass = (prefs[Keys.SPEKTRA_GLIMMERGLASS] ?: 0f).coerceIn(0f, 1f),
+                spektraMist = (prefs[Keys.SPEKTRA_MIST] ?: 0f).coerceIn(0f, 1f),
             )
         }
 
@@ -349,6 +375,48 @@ class SensorSettingsRepository(private val context: Context) {
 
     suspend fun updatePortraitBokehStyle(style: BokehStyle) = edit { prefs ->
         prefs[Keys.PORTRAIT_BOKEH_STYLE] = style.name
+    }
+
+    suspend fun updateNightModeEnabled(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.NIGHT_MODE_ENABLED] = enabled
+    }
+
+    suspend fun updateNightModelInfo(name: String, sizeBytes: Long) = edit { prefs ->
+        prefs[Keys.NIGHT_MODEL_NAME] = name
+        prefs[Keys.NIGHT_MODEL_SIZE] = sizeBytes.coerceAtLeast(0L)
+    }
+
+    suspend fun updateSpektraLook(look: SpektraFilmLook, strength: Float) = edit { prefs ->
+        prefs[Keys.SPEKTRA_FILM_LOOK] = look.name
+        prefs[Keys.SPEKTRA_LOOK_STRENGTH] = strength.coerceIn(0f, 1f)
+    }
+
+    suspend fun updateSpektraGrain(intensity: Float, saturation: Float, size: Float) = edit { prefs ->
+        prefs[Keys.SPEKTRA_GRAIN_INTENSITY] = intensity.coerceIn(0f, 1f)
+        prefs[Keys.SPEKTRA_GRAIN_SAT] = saturation.coerceIn(0f, 1f)
+        prefs[Keys.SPEKTRA_GRAIN_SIZE] = size.coerceIn(0.5f, 2.5f)
+    }
+
+    suspend fun updateSpektraHalation(intensity: Float, scatterScale: Float) = edit { prefs ->
+        prefs[Keys.SPEKTRA_HALATION_INTENSITY] = intensity.coerceIn(0f, 1f)
+        prefs[Keys.SPEKTRA_HALATION_SCALE] = scatterScale.coerceIn(0.5f, 2.5f)
+    }
+
+    suspend fun updateSpektraBloom(glimmerglass: Float, mist: Float) = edit { prefs ->
+        prefs[Keys.SPEKTRA_GLIMMERGLASS] = glimmerglass.coerceIn(0f, 1f)
+        prefs[Keys.SPEKTRA_MIST] = mist.coerceIn(0f, 1f)
+    }
+
+    suspend fun resetSpektra() = edit { prefs ->
+        prefs[Keys.SPEKTRA_FILM_LOOK] = SpektraFilmLook.NONE.name
+        prefs[Keys.SPEKTRA_LOOK_STRENGTH] = 0.85f
+        prefs[Keys.SPEKTRA_GRAIN_INTENSITY] = 0f
+        prefs[Keys.SPEKTRA_GRAIN_SAT] = 0.25f
+        prefs[Keys.SPEKTRA_GRAIN_SIZE] = 1.0f
+        prefs[Keys.SPEKTRA_HALATION_INTENSITY] = 0f
+        prefs[Keys.SPEKTRA_HALATION_SCALE] = 1.2f
+        prefs[Keys.SPEKTRA_GLIMMERGLASS] = 0f
+        prefs[Keys.SPEKTRA_MIST] = 0f
     }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {

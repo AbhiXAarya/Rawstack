@@ -4,6 +4,8 @@
 
     <!-- Camera2 RAW capture permissions -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Optional one-tap download of RawNIND model_bayer.onnx (~31.1 MB) for Night mode -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Legacy storage write strictly capped to API 28 for DCIM export; API 29+ uses zero-permission MediaStore -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

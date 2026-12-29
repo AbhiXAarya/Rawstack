@@ -109,6 +109,7 @@ import com.example.data.CaptureMode
 import com.example.data.ExportMode
 import com.example.data.GridOverlayMode
 import com.example.data.SensorSettings
+import com.example.data.SpektraFilmLook
 import com.example.data.ToneMapperMode
 import com.example.gl.BokehGlSurfaceView
 import com.example.gl.BokehRenderParams
@@ -117,6 +118,7 @@ import com.example.gl.LiveRawGlRenderer
 import com.example.gl.LiveRawGlSurfaceView
 import com.example.gl.LiveRawPreviewParams
 import com.example.portrait.PortraitProcessor
+import com.example.raw.SpektraEffectsProcessor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -190,6 +192,18 @@ fun ViewfinderScreen(
     onSelectPortraitBokehStyle: (BokehStyle) -> Unit,
     onSetPortraitFocusPoint: (Float, Float) -> Unit,
     onShutterPortrait: (useHardware: Boolean, fallbackBitmap: Bitmap?) -> Unit,
+    nightModelReady: Boolean,
+    nightDownloadProgress: Float?,
+    nightDownloadLabel: String,
+    onToggleNightMode: (Boolean) -> Unit,
+    onDownloadNightModel: () -> Unit,
+    onCancelNightDownload: () -> Unit,
+    onImportNightModel: () -> Unit,
+    onUpdateSpektraLook: (look: SpektraFilmLook, strength: Float) -> Unit,
+    onUpdateSpektraGrain: (intensity: Float, saturation: Float, size: Float) -> Unit,
+    onUpdateSpektraHalation: (intensity: Float, scatterScale: Float) -> Unit,
+    onUpdateSpektraBloom: (glimmerglass: Float, mist: Float) -> Unit,
+    onResetSpektra: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -304,7 +318,9 @@ fun ViewfinderScreen(
         if (settings.captureMode != CaptureMode.BURST && activePanel == CameraTopPanel.HDR) {
             activePanel = CameraTopPanel.NONE
         }
-        if (settings.captureMode != CaptureMode.PHOTO && activePanel == CameraTopPanel.PHOTO_TOOLS) {
+        if (settings.captureMode != CaptureMode.PHOTO &&
+            (activePanel == CameraTopPanel.PHOTO_TOOLS || activePanel == CameraTopPanel.SPEKTRA)
+        ) {
             activePanel = CameraTopPanel.NONE
         }
     }
@@ -419,6 +435,15 @@ fun ViewfinderScreen(
         settings.focusPeakingEnabled,
         settings.lookContrast,
         settings.lookSaturation,
+        settings.spektraFilmLook,
+        settings.spektraLookStrength,
+        settings.spektraGrainIntensity,
+        settings.spektraGrainSaturation,
+        settings.spektraGrainSize,
+        settings.spektraHalationIntensity,
+        settings.spektraHalationScale,
+        settings.spektraGlimmerglass,
+        settings.spektraMist,
         telemetry.livePostRawGain,
         holdingBypass,
         splitCompareActive,
@@ -438,6 +463,16 @@ fun ViewfinderScreen(
             splitRatio = if (splitCompareActive && !holdingBypass) splitRatio else 0f,
             lookContrast = settings.lookContrast,
             lookSaturation = settings.lookSaturation,
+            spektraLookId = settings.spektraFilmLook.id,
+            spektraLookStrength = settings.spektraLookStrength,
+            spektraBypassLut = SpektraEffectsProcessor.shouldBypassCubeLut(settings),
+            spektraGrainIntensity = settings.spektraGrainIntensity,
+            spektraGrainSaturation = settings.spektraGrainSaturation,
+            spektraGrainSize = settings.spektraGrainSize,
+            spektraHalationIntensity = settings.spektraHalationIntensity,
+            spektraHalationScale = settings.spektraHalationScale,
+            spektraGlimmerglass = settings.spektraGlimmerglass,
+            spektraMist = settings.spektraMist,
         )
     }
 
@@ -472,7 +507,8 @@ fun ViewfinderScreen(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val anyNrActive = settings.temporalDenoiseEnabled ||
+            val anyNrActive = settings.nightModeEnabled ||
+                settings.temporalDenoiseEnabled ||
                 settings.chromaDenoiseEnabled ||
                 settings.luminanceDenoiseEnabled
             val anyPhotoToolActive = settings.histogramEnabled ||
@@ -742,6 +778,24 @@ fun ViewfinderScreen(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
+                        if (settings.nightModeEnabled) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = CameraYellow.copy(alpha = 0.20f),
+                                border = BorderStroke(1.dp, CameraYellow.copy(alpha = 0.7f)),
+                                modifier = Modifier.testTag("night_active_badge"),
+                            ) {
+                                Text(
+                                    text = if (nightModelReady) "NIGHT · AI" else "NIGHT",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = CameraYellow,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
                         if (settings.histogramEnabled) {
                             LiveHistogramWidget(
                                 data = if (settings.gpuPreviewEnabled) liveHistogram else fallbackHistogram,
@@ -789,6 +843,29 @@ fun ViewfinderScreen(
                         }
                     }
                 }
+            }
+
+            // Right-side colorful round Spektra button in Photo mode
+            if (settings.captureMode == CaptureMode.PHOTO &&
+                (activePanel == CameraTopPanel.NONE || activePanel == CameraTopPanel.SPEKTRA) &&
+                countdownSeconds == 0
+            ) {
+                val spektraActive = SpektraEffectsProcessor.isActive(settings)
+                SpektraRoundButton(
+                    isActive = spektraActive,
+                    isPanelOpen = activePanel == CameraTopPanel.SPEKTRA,
+                    onClick = {
+                        zoomExpanded = false
+                        activePanel = if (activePanel == CameraTopPanel.SPEKTRA) {
+                            CameraTopPanel.NONE
+                        } else {
+                            CameraTopPanel.SPEKTRA
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 10.dp),
+                )
             }
 
             // Self-Timer Countdown Overlay
@@ -1009,6 +1086,13 @@ fun ViewfinderScreen(
                     CameraTopPanel.NOISE_REDUCTION -> NoiseReductionOverlay(
                         settings = settings,
                         activeIso = if (settings.autoExposureEnabled) telemetry.liveIso else settings.manualIso,
+                        nightModelReady = nightModelReady,
+                        nightDownloadProgress = nightDownloadProgress,
+                        nightDownloadLabel = nightDownloadLabel,
+                        onToggleNightMode = onToggleNightMode,
+                        onDownloadNightModel = onDownloadNightModel,
+                        onCancelNightDownload = onCancelNightDownload,
+                        onImportNightModel = onImportNightModel,
                         onUpdateNoiseReduction = onUpdateNoiseReduction,
                         onClose = { activePanel = CameraTopPanel.NONE },
                     )
@@ -1023,6 +1107,16 @@ fun ViewfinderScreen(
                         liveExposureNs = telemetry.liveExposureNs,
                         onUpdateExposure = onUpdateExposure,
                         onUpdateWhiteBalance = onUpdateWhiteBalance,
+                        onClose = { activePanel = CameraTopPanel.NONE },
+                    )
+                    CameraTopPanel.SPEKTRA -> SpektraPanelOverlay(
+                        settings = settings,
+                        gpuPreviewEnabled = settings.gpuPreviewEnabled,
+                        onUpdateLook = onUpdateSpektraLook,
+                        onUpdateGrain = onUpdateSpektraGrain,
+                        onUpdateHalation = onUpdateSpektraHalation,
+                        onUpdateBloom = onUpdateSpektraBloom,
+                        onResetEffects = onResetSpektra,
                         onClose = { activePanel = CameraTopPanel.NONE },
                     )
                     else -> Unit

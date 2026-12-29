@@ -160,6 +160,7 @@ object RawHdrProcessor {
             val accumHighlightW: FloatArray? = if (hasExposureBracket) FloatArray(totalPx) else null
             val motionSub = ByteArray(subW * subH) { 255.toByte() }
 
+            var curLinBuf: FloatArray? = null
             var mergedCount = 1
             for (fIdx in frames.indices) {
                 if (fIdx == refIdx) continue
@@ -170,7 +171,8 @@ object RawHdrProcessor {
 
                 val curEv = max(1.0, curFrame.exposureTimeNs.toDouble() * curFrame.iso)
                 val evScale = (refEv / curEv).toFloat()
-                val curLin = unpackCropLinear(curFrame, crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern)
+                val reusableBuf = curLinBuf ?: FloatArray(totalPx).also { curLinBuf = it }
+                val curLin = unpackCropLinear(curFrame, crop.left, crop.top, fullW, fullH, activeBlack, activeWhite, metadata.cfaPattern, reusableBuf)
                 val curQuadLuma = ProNoiseEngine.buildBayerQuadLuma(curLin, fullW, fullH)
 
                 val flow = ProNoiseEngine.estimateTiledBayerFlow(
@@ -528,8 +530,10 @@ object RawHdrProcessor {
         blackLevel: FloatArray,
         whiteLevel: Float,
         cfaPattern: Int,
+        dst: FloatArray? = null,
     ): FloatArray {
-        val out = FloatArray(outW * outH)
+        val needed = outW * outH
+        val out = if (dst != null && dst.size >= needed) dst else FloatArray(needed)
         val buf = frame.buffer
         val stride = frame.rowStrideBytes
         val bufSize = buf.size

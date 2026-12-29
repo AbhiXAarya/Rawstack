@@ -71,8 +71,10 @@ object ProNoiseEngine {
         val cols: Int,
         val rows: Int,
         val tileStep: Int, // full-res pixels per grid cell (always even)
-        val dx: IntArray,  // full-res even pixel shifts
+        val dx: IntArray,  // full-res even pixel shifts (fallback / highlight rescue)
         val dy: IntArray,
+        val subDx: FloatArray, // full-res sub-pixel refined shifts (CFA-safe on 2x sub-planes!)
+        val subDy: FloatArray,
         val valid: FloatArray, // 0..1 match confidence
     ) {
         fun sampleShift(x: Int, y: Int): Pair<Int, Int> {
@@ -80,6 +82,12 @@ object ProNoiseEngine {
             val cy = (y / tileStep).coerceIn(0, rows - 1)
             val i = cy * cols + cx
             return dx[i] to dy[i]
+        }
+
+        fun tileIndex(x: Int, y: Int): Int {
+            val cx = (x / tileStep).coerceIn(0, cols - 1)
+            val cy = (y / tileStep).coerceIn(0, rows - 1)
+            return cy * cols + cx
         }
     }
 
@@ -157,6 +165,8 @@ object ProNoiseEngine {
         val rows = max(1, (lumaH + tileL0 - 1) / tileL0)
         val outDx = IntArray(cols * rows)
         val outDy = IntArray(cols * rows)
+        val outSubDx = FloatArray(cols * rows)
+        val outSubDy = FloatArray(cols * rows)
         val outValid = FloatArray(cols * rows)
 
         ParallelExec.parallelRows(rows, minRowsForParallel = 8) { tyStart, tyEnd ->
@@ -185,10 +195,23 @@ object ProNoiseEngine {
                         radius = 2, evScale = evScale,
                     )
 
+                    // Parabolic sub-pixel refinement on the 4 immediate neighbors of (d0x, d0y)
+                    val eC = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x, d0y, evScale)
+                    val eL = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x - 1, d0y, evScale)
+                    val eR = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x + 1, d0y, evScale)
+                    val eU = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x, d0y - 1, evScale)
+                    val eD = blockErrorAt(refLuma, curLuma, lumaW, lumaH, xL0, yL0, max(4, bwL0), max(4, bhL0), d0x, d0y + 1, evScale)
+                    val denomX = eL - 2f * eC + eR
+                    val denomY = eU - 2f * eC + eD
+                    val fracX = if (denomX > 1e-5f) (0.5f * (eL - eR) / denomX).coerceIn(-0.5f, 0.5f) else 0f
+                    val fracY = if (denomY > 1e-5f) (0.5f * (eU - eD) / denomY).coerceIn(-0.5f, 0.5f) else 0f
+
                     val idx = ty * cols + tx
-                    // Multiply by 2 -> strictly EVEN full-res Bayer shift (preserves CFA parity!)
+                    // Multiply by 2 -> full-res Bayer pixels (dx/dy even; subDx/subDy fractional)
                     outDx[idx] = d0x * 2
                     outDy[idx] = d0y * 2
+                    outSubDx[idx] = (d0x + fracX) * 2f
+                    outSubDy[idx] = (d0y + fracY) * 2f
 
                     // Evaluate match confidence against expected sensor noise std dev
                     val midX = (xL0 + bwL0 / 2).coerceIn(0, lumaW - 1)
@@ -202,14 +225,111 @@ object ProNoiseEngine {
             }
         }
 
+        // Spatial 3×3 median flow regularization: fixes flat-sky / repeating-texture outlier tiles
+        if (cols >= 3 && rows >= 3) {
+            val regDx = outDx.copyOf()
+            val regDy = outDy.copyOf()
+            val regSubDx = outSubDx.copyOf()
+            val regSubDy = outSubDy.copyOf()
+            val regValid = outValid.copyOf()
+            val xsBuf = FloatArray(9)
+            val ysBuf = FloatArray(9)
+            for (ty in 0 until rows) {
+                val yMin = max(0, ty - 1)
+                val yMax = min(rows - 1, ty + 1)
+                for (tx in 0 until cols) {
+                    val xMin = max(0, tx - 1)
+                    val xMax = min(cols - 1, tx + 1)
+                    var n = 0
+                    for (ny in yMin..yMax) {
+                        val rOff = ny * cols
+                        for (nx in xMin..xMax) {
+                            val ni = rOff + nx
+                            xsBuf[n] = outSubDx[ni]
+                            ysBuf[n] = outSubDy[ni]
+                            n++
+                        }
+                    }
+                    // Insertion sort tiny 4..9 element array (zero allocation!)
+                    for (i in 1 until n) {
+                        val vx = xsBuf[i]; var j = i - 1
+                        while (j >= 0 && xsBuf[j] > vx) { xsBuf[j + 1] = xsBuf[j]; j-- }
+                        xsBuf[j + 1] = vx
+                        val vy = ysBuf[i]; j = i - 1
+                        while (j >= 0 && ysBuf[j] > vy) { ysBuf[j + 1] = ysBuf[j]; j-- }
+                        ysBuf[j + 1] = vy
+                    }
+                    val medX = xsBuf[n / 2]
+                    val medY = ysBuf[n / 2]
+                    val idx = ty * cols + tx
+                    val diff = abs(outSubDx[idx] - medX) + abs(outSubDy[idx] - medY)
+                    if (diff > 6.0f && outValid[idx] < 0.85f) {
+                        regSubDx[idx] = medX
+                        regSubDy[idx] = medY
+                        regDx[idx] = ((medX * 0.5f).roundToInt()) * 2
+                        regDy[idx] = ((medY * 0.5f).roundToInt()) * 2
+                        regValid[idx] = outValid[idx] * 0.72f
+                    }
+                }
+            }
+            return TileFlowField(
+                cols = cols,
+                rows = rows,
+                tileStep = tileL0 * 2,
+                dx = regDx,
+                dy = regDy,
+                subDx = regSubDx,
+                subDy = regSubDy,
+                valid = regValid,
+            )
+        }
+
         return TileFlowField(
             cols = cols,
             rows = rows,
             tileStep = tileL0 * 2,
             dx = outDx,
             dy = outDy,
+            subDx = outSubDx,
+            subDy = outSubDy,
             valid = outValid,
         )
+    }
+
+    private fun blockErrorAt(
+        ref: FloatArray,
+        cur: FloatArray,
+        w: Int,
+        h: Int,
+        x0: Int,
+        y0: Int,
+        bw: Int,
+        bh: Int,
+        dx: Int,
+        dy: Int,
+        evScale: Float,
+    ): Float {
+        val step = if (bw * bh > 256) 2 else 1
+        var err = 0f
+        var cnt = 0
+        val yEnd = min(h, y0 + bh)
+        val xEnd = min(w, x0 + bw)
+        var y = y0
+        while (y < yEnd) {
+            val sy = (y + dy).coerceIn(0, h - 1)
+            val rOff = y * w
+            val sOff = sy * w
+            var x = x0
+            while (x < xEnd) {
+                val sx = (x + dx).coerceIn(0, w - 1)
+                val d = abs(cur[sOff + sx] * evScale - ref[rOff + x])
+                err += if (d < 0.20f) d else 0.20f + (d - 0.20f) * 0.25f
+                cnt++
+                x += step
+            }
+            y += step
+        }
+        return if (cnt > 0) err / cnt else Float.MAX_VALUE
     }
 
     private fun searchBlockL1(
@@ -353,26 +473,61 @@ object ProNoiseEngine {
             for (x0 in xs) {
                 val centerFullX = (x0 + 4) * 2 + pxOff
                 val centerFullY = (y0 + 4) * 2 + pyOff
-                val (dxFull, dyFull) = flow.sampleShift(centerFullX, centerFullY)
-                val dxSub = dxFull / 2
-                val dySub = dyFull / 2
+                val tIdx = flow.tileIndex(centerFullX, centerFullY)
+                val subDxS = flow.subDx[tIdx] * 0.5f
+                val subDyS = flow.subDy[tIdx] * 0.5f
+                val dxSub = kotlin.math.floor(subDxS).toInt()
+                val dySub = kotlin.math.floor(subDyS).toInt()
+                val fx = subDxS - dxSub
+                val fy = subDyS - dySub
+                val useBilinear = fx > 0.05f && fx < 0.95f || fy > 0.05f && fy < 0.95f
 
                 // Gather 8x8 difference patch (DCT is linear: DCT(cur - ref) == DCT(cur) - DCT(ref),
-                // eliminating an entire 2D forward DCT per tile with mathematically identical output!)
+                // eliminating an entire 2D forward DCT per tile with mathematically identical output!).
+                // Sub-pixel bilinear runs strictly on the same CFA sub-plane so color parity is exact!
                 var meanRef = 0f
-                for (r in 0 until TILE) {
-                    val ry = (y0 + r) * 2 + pyOff
-                    val sy = ((y0 + r + dySub).coerceIn(0, subH - 1)) * 2 + pyOff
-                    val refRow = ry * fullW
-                    val curRow = sy * fullW
-                    val pOff = r * TILE
-                    for (c in 0 until TILE) {
-                        val rx = (x0 + c) * 2 + pxOff
-                        val sx = ((x0 + c + dxSub).coerceIn(0, subW - 1)) * 2 + pxOff
-                        val rv = refBayer[refRow + rx]
-                        val sv = curBayer[curRow + sx] * evScale
-                        diffPatch[pOff + c] = sv - rv
-                        meanRef += rv
+                if (!useBilinear) {
+                    val ix = (if (fx >= 0.5f) dxSub + 1 else dxSub)
+                    val iy = (if (fy >= 0.5f) dySub + 1 else dySub)
+                    for (r in 0 until TILE) {
+                        val ry = (y0 + r) * 2 + pyOff
+                        val sy = ((y0 + r + iy).coerceIn(0, subH - 1)) * 2 + pyOff
+                        val refRow = ry * fullW
+                        val curRow = sy * fullW
+                        val pOff = r * TILE
+                        for (c in 0 until TILE) {
+                            val rx = (x0 + c) * 2 + pxOff
+                            val sx = ((x0 + c + ix).coerceIn(0, subW - 1)) * 2 + pxOff
+                            val rv = refBayer[refRow + rx]
+                            val sv = curBayer[curRow + sx] * evScale
+                            diffPatch[pOff + c] = sv - rv
+                            meanRef += rv
+                        }
+                    }
+                } else {
+                    val wx0 = 1f - fx
+                    val wy0 = 1f - fy
+                    for (r in 0 until TILE) {
+                        val ry = (y0 + r) * 2 + pyOff
+                        val sy0s = (y0 + r + dySub).coerceIn(0, subH - 1)
+                        val sy1s = (sy0s + 1).coerceAtMost(subH - 1)
+                        val refRow = ry * fullW
+                        val curRow0 = (sy0s * 2 + pyOff) * fullW
+                        val curRow1 = (sy1s * 2 + pyOff) * fullW
+                        val pOff = r * TILE
+                        for (c in 0 until TILE) {
+                            val rx = (x0 + c) * 2 + pxOff
+                            val sx0s = (x0 + c + dxSub).coerceIn(0, subW - 1)
+                            val sx1s = (sx0s + 1).coerceAtMost(subW - 1)
+                            val sx0 = sx0s * 2 + pxOff
+                            val sx1 = sx1s * 2 + pxOff
+                            val top = curBayer[curRow0 + sx0] * wx0 + curBayer[curRow0 + sx1] * fx
+                            val bot = curBayer[curRow1 + sx0] * wx0 + curBayer[curRow1 + sx1] * fx
+                            val rv = refBayer[refRow + rx]
+                            val sv = (top * wy0 + bot * fy) * evScale
+                            diffPatch[pOff + c] = sv - rv
+                            meanRef += rv
+                        }
                     }
                 }
                 meanRef *= (1f / (TILE * TILE))
