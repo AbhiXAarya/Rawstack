@@ -26,10 +26,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Eco
 import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,6 +83,7 @@ enum class CameraTopPanel {
     EXPOSURE,
     PHOTO_TOOLS,
     SPEKTRA,
+    COLOR_SCIENCE,
 }
 
 @Composable
@@ -909,66 +912,78 @@ fun ToneMapOverlay(
                 }
             }
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(end = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ToneMapperMode.CAMERA_PRIMARY.forEach { mode ->
-                    val selected = activeMode == mode || (mode == ToneMapperMode.AGX && activeMode == ToneMapperMode.AGX_PUNCHY)
-                    Surface(
-                        onClick = { onSelectMode(mode) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (selected) CameraYellow.copy(alpha = 0.14f) else Color(0xFF1C1C1E),
-                        border = BorderStroke(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) CameraYellow else Color(0x28FFFFFF),
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("tonemap_option_${mode.name.lowercase()}"),
+                ToneMapperMode.CAMERA_PRIMARY.chunked(3).forEach { rowModes ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                        rowModes.forEach { mode ->
+                            val selected = activeMode == mode || (mode == ToneMapperMode.AGX && activeMode == ToneMapperMode.AGX_PUNCHY)
+                            Surface(
+                                onClick = { onSelectMode(mode) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) CameraYellow.copy(alpha = 0.14f) else Color(0xFF1C1C1E),
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) CameraYellow else Color(0x28FFFFFF),
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("tonemap_option_${mode.name.lowercase()}"),
                             ) {
-                                Text(
-                                    text = mode.label,
-                                    style = MaterialTheme.typography.titleSmall.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                    ),
-                                    color = if (selected) CameraYellow else Color.White,
-                                    maxLines = 1,
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(if (selected) CameraYellow else Color(0x33FFFFFF)),
-                                )
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = mode.label,
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                            ),
+                                            color = if (selected) CameraYellow else Color.White,
+                                            maxLines = 1,
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(if (selected) CameraYellow else Color(0x33FFFFFF)),
+                                        )
+                                    }
+                                    ToneCurveGlyph(
+                                        mode = mode,
+                                        color = if (selected) CameraYellow else Color(0xFFB0B0B6),
+                                    )
+                                    Text(
+                                        text = when (mode) {
+                                            ToneMapperMode.NATURAL -> "True-to-life HNCS color"
+                                            ToneMapperMode.VIBRANT -> "Fujifilm rich color"
+                                            ToneMapperMode.CINEMA -> "ARRI/Fuji roll-off & color"
+                                            ToneMapperMode.ACES_FILMIC -> "Filmic AP1 contrast"
+                                            ToneMapperMode.LINEAR -> "Rec.709 only (lighter)"
+                                            else -> "Soft highlight roll-off"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = Color(0xFFA0A0A8),
+                                        maxLines = 2,
+                                    )
+                                }
                             }
-                            ToneCurveGlyph(
-                                mode = mode,
-                                color = if (selected) CameraYellow else Color(0xFFB0B0B6),
-                            )
-                            Text(
-                                text = when (mode) {
-                                    ToneMapperMode.CINEMA -> "ARRI/Fuji roll-off & color"
-                                    ToneMapperMode.ACES_FILMIC -> "Filmic AP1 contrast"
-                                    ToneMapperMode.LINEAR -> "Rec.709 only (lighter)"
-                                    else -> "Soft highlight roll-off"
-                                },
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = Color(0xFFA0A0A8),
-                                maxLines = 2,
-                            )
+                        }
+                        repeat(3 - rowModes.size) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -994,6 +1009,8 @@ private fun ToneCurveGlyph(
         val path = Path().apply {
             moveTo(0f, h - 2f)
             when (mode) {
+                ToneMapperMode.NATURAL -> cubicTo(w * 0.25f, h * 0.78f, w * 0.56f, h * 0.26f, w, 4f)
+                ToneMapperMode.VIBRANT -> cubicTo(w * 0.26f, h * 0.92f, w * 0.44f, h * 0.14f, w, 3f)
                 ToneMapperMode.CINEMA -> cubicTo(w * 0.22f, h * 0.96f, w * 0.48f, h * 0.14f, w, 4f)
                 ToneMapperMode.ACES_FILMIC -> cubicTo(w * 0.25f, h - 2f, w * 0.42f, h * 0.08f, w, 3f)
                 ToneMapperMode.LINEAR -> lineTo(w, 3f)
@@ -1001,5 +1018,119 @@ private fun ToneCurveGlyph(
             }
         }
         drawPath(path, color = color, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
+    }
+}
+
+@Composable
+fun ColorScienceOverlay(
+    activeMode: ToneMapperMode,
+    onSelectMode: (ToneMapperMode) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = CameraSheetBg,
+        border = BorderStroke(1.dp, CameraSheetBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.panel_color_science_title),
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White,
+                )
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.testTag("close_color_science_panel"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = stringResource(R.string.cd_close_panel),
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val options = listOf(
+                    Triple(
+                        ToneMapperMode.NATURAL,
+                        Icons.Outlined.Eco,
+                        stringResource(R.string.color_science_natural_sub),
+                    ),
+                    Triple(
+                        ToneMapperMode.VIBRANT,
+                        Icons.Outlined.AutoAwesome,
+                        stringResource(R.string.color_science_vibrant_sub),
+                    ),
+                )
+                options.forEach { (mode, icon, subtitle) ->
+                    val selected = activeMode == mode
+                    val contentColor = if (selected) Color.Black else Color.White
+                    val subColor = if (selected) Color(0xCC000000) else Color(0xFFA0A0A8)
+                    Surface(
+                        onClick = { onSelectMode(mode) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected) CameraYellow else Color(0xFF1C1C1E),
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) CameraYellow else Color(0x28FFFFFF),
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("color_science_${mode.name.lowercase()}"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = mode.label,
+                                tint = contentColor,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                    ),
+                                    color = contentColor,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = subColor,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

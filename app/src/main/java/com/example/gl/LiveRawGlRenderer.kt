@@ -586,7 +586,7 @@ uniform vec4 uBlackLevel;
 uniform float uWhiteLevel;
 uniform vec3 uWbGains;
 uniform mat3 uCamTo709;
-uniform int uToneMapper; // 0=AgX, 2=ACES, 4=Rec.709 pure
+uniform int uToneMapper; // 0=AgX, 2=ACES, 4=Rec.709 pure, 5=Cinema, 6=Natural (HNCS), 7=Vibrant (Fujifilm)
 uniform int uHasLut;
 uniform float uLutStrength;
 uniform float uLutSize;
@@ -770,6 +770,76 @@ vec3 cinemaToneMap(vec3 col) {
     return clamp(CINEMA_OUTSET * m, 0.0, 1.0);
 }
 
+vec3 naturalCurve3(vec3 x) {
+    return clamp((x * (1.08 * x + 0.018)) / max(vec3(1e-4), x * (x + 0.36) + 0.070), 0.0, 1.0);
+}
+
+float naturalCurve1(float x) {
+    return clamp((x * (1.08 * x + 0.018)) / max(1e-4, x * (x + 0.36) + 0.070), 0.0, 1.0);
+}
+
+vec3 naturalToneMap(vec3 col) {
+    const mat3 NATURAL_HUE = mat3(
+         1.015, -0.010, -0.005,
+        -0.010,  1.015, -0.010,
+        -0.005, -0.005,  1.015
+    );
+    const mat3 NATURAL_INSET = mat3(
+        0.950, 0.025, 0.025,
+        0.025, 0.950, 0.025,
+        0.025, 0.025, 0.950
+    );
+    const mat3 NATURAL_OUTSET = mat3(
+         1.0540541, -0.0270270, -0.0270270,
+        -0.0270270,  1.0540541, -0.0270270,
+        -0.0270270, -0.0270270,  1.0540541
+    );
+    vec3 h = max(vec3(0.0), NATURAL_HUE * max(col, vec3(0.0)));
+    vec3 ins = max(vec3(0.0), NATURAL_INSET * h);
+    vec3 m = naturalCurve3(ins);
+    float yM = naturalCurve1(dot(ins, vec3(0.2126, 0.7152, 0.0722)));
+    float t = clamp((yM - 0.65) / 0.35, 0.0, 1.0);
+    m = mix(m, vec3(yM), t * t * (3.0 - 2.0 * t) * 0.35);
+    return clamp(NATURAL_OUTSET * m, 0.0, 1.0);
+}
+
+vec3 vibrantCurve3(vec3 x) {
+    return clamp((x * (1.12 * x + 0.012)) / max(vec3(1e-4), x * (x + 0.38) + 0.062), 0.0, 1.0);
+}
+
+float vibrantCurve1(float x) {
+    return clamp((x * (1.12 * x + 0.012)) / max(1e-4, x * (x + 0.38) + 0.062), 0.0, 1.0);
+}
+
+vec3 vibrantToneMap(vec3 col) {
+    const mat3 VIBRANT_HUE = mat3(
+         1.105, -0.055, -0.020,
+        -0.065,  1.095, -0.085,
+        -0.040, -0.040,  1.105
+    );
+    const mat3 VIBRANT_INSET = mat3(
+        0.900, 0.040, 0.030,
+        0.055, 0.910, 0.060,
+        0.045, 0.050, 0.910
+    );
+    const mat3 VIBRANT_OUTSET = mat3(
+         1.115678, -0.047191, -0.033669,
+        -0.064025,  1.105605, -0.070786,
+        -0.051653, -0.058414,  1.104455
+    );
+    vec3 h = max(vec3(0.0), VIBRANT_HUE * max(col, vec3(0.0)));
+    vec3 ins = max(vec3(0.0), VIBRANT_INSET * h);
+    vec3 m = vibrantCurve3(ins);
+    float yM = vibrantCurve1(dot(ins, vec3(0.2126, 0.7152, 0.0722)));
+    float skin = (m.r > m.g && m.g > m.b && (m.r - m.b) > 0.02)
+        ? clamp(((m.r - m.b) - 0.02) / 0.32, 0.0, 1.0) : 0.0;
+    float lift = 1.0 + 0.14 * (1.0 - 0.55 * skin);
+    m = clamp(mix(vec3(yM), m, lift), 0.0, 1.0);
+    float t = clamp((yM - 0.60) / 0.38, 0.0, 1.0);
+    m = mix(m, vec3(yM), t * t * (3.0 - 2.0 * t) * 0.45);
+    return clamp(VIBRANT_OUTSET * m, 0.0, 1.0);
+}
+
 void main() {
     if (uHasRaw == 0) {
         fragColor = vec4(0.03, 0.03, 0.035, 1.0);
@@ -816,14 +886,16 @@ void main() {
     if (useBypass) {
         displayRgb = linearToRec709(clamp(recLin, 0.0, 1.0));
     } else {
-        vec3 mapped = (uToneMapper == 5) ? cinemaToneMap(recLin)
+        vec3 mapped = (uToneMapper == 7) ? vibrantToneMap(recLin)
+                    : (uToneMapper == 6) ? naturalToneMap(recLin)
+                    : (uToneMapper == 5) ? cinemaToneMap(recLin)
                     : (uToneMapper == 2) ? acesFilmic(recLin)
                     : (uToneMapper == 0) ? agxToneMap(recLin)
                     : clamp(recLin, 0.0, 1.0);
         displayRgb = linearToRec709(mapped);
 
-        // Filmic ARRI/Fuji-inspired Rec.709 polish (skipped in Neutral mode)
-        if (uToneMapper != 4) {
+        // Filmic ARRI/Fuji-inspired Rec.709 polish (skipped in Neutral and Natural HNCS modes)
+        if (uToneMapper != 4 && uToneMapper != 6) {
             vec3 pc = clamp(displayRgb, 0.0, 1.0);
             vec3 ps = pc * pc * (3.0 - 2.0 * pc);
             displayRgb = mix(pc, ps, 0.10);

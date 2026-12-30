@@ -374,6 +374,8 @@ object JpegExporter {
                         ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(rLin, gLin, bLin, punchy = true)
                         ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(rLin, gLin, bLin)
                         ToneMapperMode.CINEMA -> ColorScience.cinemaToneMapRgb(rLin, gLin, bLin)
+                        ToneMapperMode.NATURAL -> ColorScience.naturalToneMapRgb(rLin, gLin, bLin)
+                        ToneMapperMode.VIBRANT -> ColorScience.vibrantToneMapRgb(rLin, gLin, bLin)
                         else -> Triple(
                             ColorScience.toneMapChannel(rLin, settings.toneMapper),
                             ColorScience.toneMapChannel(gLin, settings.toneMapper),
@@ -385,7 +387,7 @@ object JpegExporter {
                     var gOut = fastRec709(mg)
                     var bOut = fastRec709(mb)
 
-                    if (settings.toneMapper != ToneMapperMode.LINEAR) {
+                    if (settings.toneMapper != ToneMapperMode.LINEAR && settings.toneMapper != ToneMapperMode.NATURAL) {
                         val (vr, vg, vb) = ColorScience.applyPunchyVividLook(rOut, gOut, bOut)
                         rOut = vr; gOut = vg; bOut = vb
                     }

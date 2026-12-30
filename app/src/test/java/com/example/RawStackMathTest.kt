@@ -565,4 +565,53 @@ class RawStackMathTest {
         val hdrSpread = hr - hb
         assertTrue("Overexposed chroma should roll smoothly toward white (mid=$midSpread, hdr=$hdrSpread)", hdrSpread < midSpread)
     }
+
+    @Test
+    fun naturalToneMap_preservesNeutralAndTrueToLifeHeadroom() {
+        // Strict neutral preservation across shadows, mid-grey, diffuse white, and HDR peaks
+        for (v in listOf(0.02f, 0.05f, 0.18f, 0.5f, 1.0f, 2.5f, 4.0f)) {
+            val (r, g, b) = com.example.color.ColorScience.naturalToneMapRgb(v, v, v)
+            assertEquals(g, r, 0.001f)
+            assertEquals(g, b, 0.001f)
+        }
+        val (_, gMid, _) = com.example.color.ColorScience.naturalToneMapRgb(0.18f, 0.18f, 0.18f)
+        val (_, gOne, _) = com.example.color.ColorScience.naturalToneMapRgb(1.0f, 1.0f, 1.0f)
+        val (_, gHdr, _) = com.example.color.ColorScience.naturalToneMapRgb(2.5f, 2.5f, 2.5f)
+        assertTrue("Mid-grey should stay luminous & natural (got $gMid)", gMid in 0.20f..0.28f)
+        assertTrue("Diffuse white should hold smooth cushion headroom (got $gOne)", gOne in 0.72f..0.85f)
+        assertTrue("HDR highlight should glide monotonically above white (one=$gOne, hdr=$gHdr)", gHdr > gOne && gHdr <= 1.0f)
+
+        // Subtle path-to-white softens strongly overexposed primaries without skewing midtones
+        val (mr, _, mb) = com.example.color.ColorScience.naturalToneMapRgb(0.8f, 0.2f, 0.1f)
+        val (hr, _, hb) = com.example.color.ColorScience.naturalToneMapRgb(4.0f, 1.0f, 0.5f)
+        assertTrue("Overexposed chroma should roll softly toward white (mid=${mr - mb}, hdr=${hr - hb})", (hr - hb) < (mr - mb))
+    }
+
+    @Test
+    fun vibrantToneMap_preservesNeutralAndEnhancesColorOverNatural() {
+        // Strict neutral preservation across shadows, mid-grey, diffuse white, and HDR peaks
+        for (v in listOf(0.02f, 0.05f, 0.18f, 0.5f, 1.0f, 2.5f, 4.0f)) {
+            val (r, g, b) = com.example.color.ColorScience.vibrantToneMapRgb(v, v, v)
+            assertEquals(g, r, 0.001f)
+            assertEquals(g, b, 0.001f)
+        }
+        val (_, gMid, _) = com.example.color.ColorScience.vibrantToneMapRgb(0.18f, 0.18f, 0.18f)
+        val (_, gOne, _) = com.example.color.ColorScience.vibrantToneMapRgb(1.0f, 1.0f, 1.0f)
+        val (_, gHdr, _) = com.example.color.ColorScience.vibrantToneMapRgb(2.5f, 2.5f, 2.5f)
+        assertTrue("Mid-grey should stay rich & luminous (got $gMid)", gMid in 0.20f..0.28f)
+        assertTrue("Diffuse white should preserve headroom (got $gOne)", gOne in 0.72f..0.85f)
+        assertTrue("HDR highlight should roll smoothly above white (one=$gOne, hdr=$gHdr)", gHdr > gOne && gHdr <= 1.0f)
+
+        // Fujifilm Vibrant should render noticeably richer sky/foliage chroma than Hasselblad Natural
+        val (nr, ng, nb) = com.example.color.ColorScience.naturalToneMapRgb(0.18f, 0.55f, 0.25f)
+        val (vr, vg, vb) = com.example.color.ColorScience.vibrantToneMapRgb(0.18f, 0.55f, 0.25f)
+        val natSpread = ng - maxOf(nr, nb)
+        val vibSpread = vg - maxOf(vr, vb)
+        assertTrue("Vibrant foliage should have richer chroma than Natural (nat=$natSpread, vib=$vibSpread)", vibSpread > natSpread)
+
+        // Path-to-white softens strongly overexposed primaries cleanly
+        val (mr, _, mb) = com.example.color.ColorScience.vibrantToneMapRgb(0.8f, 0.2f, 0.1f)
+        val (hr, _, hb) = com.example.color.ColorScience.vibrantToneMapRgb(4.0f, 1.0f, 0.5f)
+        assertTrue("Overexposed chroma should roll softly toward white (mid=${mr - mb}, hdr=${hr - hb})", (hr - hb) < (mr - mb))
+    }
 }

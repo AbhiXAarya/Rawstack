@@ -187,10 +187,12 @@ enum class ToneMapperMode(val id: Int, val label: String, val shortLabel: String
     DCP_CURVE(3, "DCP Curve", "DCP", "Applies loaded Adobe .dcp ColorMatrix & ProfileToneCurve"),
     LINEAR(4, "Neutral", "NEU", "Direct Rec.709 OETF without tone curve or color look"),
     CINEMA(5, "Cinema", "CINE", "ARRI/Fuji-inspired soft shoulder, path-to-white & subtractive dye color"),
+    NATURAL(6, "Natural", "NAT", "Hasselblad-inspired Natural Colour Solution: true-to-life color, smooth rolloff & neutral skin"),
+    VIBRANT(7, "Vibrant", "VIB", "Fujifilm-inspired rich emerald foliage, luminous skin, cobalt skies & velvety rolloff"),
     ;
 
     companion object {
-        val CAMERA_PRIMARY = listOf(CINEMA, AGX, ACES_FILMIC, LINEAR)
+        val CAMERA_PRIMARY = listOf(NATURAL, VIBRANT, CINEMA, AGX, ACES_FILMIC, LINEAR)
     }
 }
 

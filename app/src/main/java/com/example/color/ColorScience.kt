@@ -360,6 +360,97 @@ object ColorScience {
     }
 
     /**
+     * Hasselblad Natural Colour Solution (HNCS)-inspired tone mapper:
+     *  1. Ultra-clean row-normalized neutral-preserving separation (zero stylized hue skew).
+     *  2. Gentle symmetric gamut-safe inset so foliage, skies, and skin remain true-to-life.
+     *  3. Broad medium-format curve with open shadows, luminous neutral mid-grey, and smooth cushion.
+     *  4. Subtle path-to-white highlight rolloff above 0.65 + exact closed-form inverse outset.
+     */
+    fun naturalToneMapRgb(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
+        val lr = max(0f, r)
+        val lg = max(0f, g)
+        val lb = max(0f, b)
+        // Row-normalized neutral-preserving matrix (row sums == 1.000)
+        val hr = max(0f,  1.015f * lr - 0.010f * lg - 0.005f * lb)
+        val hg = max(0f, -0.010f * lr + 1.015f * lg - 0.005f * lb)
+        val hb = max(0f, -0.005f * lr - 0.010f * lg + 1.015f * lb)
+        // Gentle symmetric inset matrix
+        val ir = 0.950f * hr + 0.025f * hg + 0.025f * hb
+        val ig = 0.025f * hr + 0.950f * hg + 0.025f * hb
+        val ib = 0.025f * hr + 0.025f * hg + 0.950f * hb
+
+        fun naturalCurve(x: Float): Float =
+            ((x * (1.08f * x + 0.018f)) / max(1e-4f, x * (x + 0.36f) + 0.070f)).coerceIn(0f, 1f)
+
+        var mr = naturalCurve(ir)
+        var mg = naturalCurve(ig)
+        var mb = naturalCurve(ib)
+        val lumaIn = 0.2126f * ir + 0.7152f * ig + 0.0722f * ib
+        val yMapped = naturalCurve(lumaIn)
+        val t = ((yMapped - 0.65f) / 0.35f).coerceIn(0f, 1f)
+        val ptw = t * t * (3f - 2f * t) * 0.35f
+        mr += (yMapped - mr) * ptw
+        mg += (yMapped - mg) * ptw
+        mb += (yMapped - mb) * ptw
+
+        // Exact closed-form inverse outset matrix
+        val or = ( 1.0540541f * mr - 0.0270270f * mg - 0.0270270f * mb).coerceIn(0f, 1f)
+        val og = (-0.0270270f * mr + 1.0540541f * mg - 0.0270270f * mb).coerceIn(0f, 1f)
+        val ob = (-0.0270270f * mr - 0.0270270f * mg + 1.0540541f * mb).coerceIn(0f, 1f)
+        return Triple(or, og, ob)
+    }
+
+    /**
+     * Fujifilm-inspired Vibrant tone mapper:
+     *  1. Row-normalized Provia/Velvia-inspired hue separation (emerald greens, crimson reds, cobalt skies).
+     *  2. Gamut-safe inset matrix so saturated hues stay velvety and never neon-clip.
+     *  3. Crisp black anchor, luminous midtones, and graceful HDR highlight rolloff.
+     *  4. Gentle skin-safe chroma lift + path-to-white highlight desaturation + exact inverse outset.
+     */
+    fun vibrantToneMapRgb(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
+        val lr = max(0f, r)
+        val lg = max(0f, g)
+        val lb = max(0f, b)
+        // Row-normalized Fujifilm-inspired hue matrix (row sums == 1.000)
+        val hr = max(0f,  1.105f * lr - 0.065f * lg - 0.040f * lb)
+        val hg = max(0f, -0.055f * lr + 1.095f * lg - 0.040f * lb)
+        val hb = max(0f, -0.020f * lr - 0.085f * lg + 1.105f * lb)
+        // Gamut-safe inset matrix
+        val ir = 0.900f * hr + 0.055f * hg + 0.045f * hb
+        val ig = 0.040f * hr + 0.910f * hg + 0.050f * hb
+        val ib = 0.030f * hr + 0.060f * hg + 0.910f * hb
+
+        fun fujiCurve(x: Float): Float =
+            ((x * (1.12f * x + 0.012f)) / max(1e-4f, x * (x + 0.38f) + 0.062f)).coerceIn(0f, 1f)
+
+        var mr = fujiCurve(ir)
+        var mg = fujiCurve(ig)
+        var mb = fujiCurve(ib)
+        val lumaIn = 0.2126f * ir + 0.7152f * ig + 0.0722f * ib
+        val yMapped = fujiCurve(lumaIn)
+        // Gentle Fujifilm midtone chroma lift (strictly neutral-preserving)
+        val skinMask = if (mr > mg && mg > mb && (mr - mb) > 0.02f) {
+            (((mr - mb) - 0.02f) / 0.32f).coerceIn(0f, 1f)
+        } else 0f
+        val lift = 1.0f + 0.14f * (1.0f - 0.55f * skinMask)
+        mr = (yMapped + (mr - yMapped) * lift).coerceIn(0f, 1f)
+        mg = (yMapped + (mg - yMapped) * lift).coerceIn(0f, 1f)
+        mb = (yMapped + (mb - yMapped) * lift).coerceIn(0f, 1f)
+        // Smooth path-to-white rolloff above 0.60
+        val t = ((yMapped - 0.60f) / 0.38f).coerceIn(0f, 1f)
+        val ptw = t * t * (3f - 2f * t) * 0.45f
+        mr += (yMapped - mr) * ptw
+        mg += (yMapped - mg) * ptw
+        mb += (yMapped - mb) * ptw
+
+        // Exact inverse outset matrix (row sums == 1.000)
+        val or = ( 1.115678f * mr - 0.064025f * mg - 0.051653f * mb).coerceIn(0f, 1f)
+        val og = (-0.047191f * mr + 1.105605f * mg - 0.058414f * mb).coerceIn(0f, 1f)
+        val ob = (-0.033669f * mr - 0.070786f * mg + 1.104455f * mb).coerceIn(0f, 1f)
+        return Triple(or, og, ob)
+    }
+
+    /**
      * Stephen Hill ACES Filmic RRT + ODT fit with pre-ACES highlight gamut compression
      * to prevent neon blue/red clipping, matched 1:1 with all GLSL renderers.
      */
@@ -399,6 +490,12 @@ object ColorScience {
             }
             ToneMapperMode.CINEMA -> {
                 ((v * (1.16f * v + 0.015f)) / max(1e-4f, v * (v + 0.46f) + 0.058f)).coerceIn(0f, 1f)
+            }
+            ToneMapperMode.NATURAL -> {
+                ((v * (1.08f * v + 0.018f)) / max(1e-4f, v * (v + 0.36f) + 0.070f)).coerceIn(0f, 1f)
+            }
+            ToneMapperMode.VIBRANT -> {
+                ((v * (1.12f * v + 0.012f)) / max(1e-4f, v * (v + 0.38f) + 0.062f)).coerceIn(0f, 1f)
             }
             ToneMapperMode.LINEAR -> v.coerceIn(0f, 1f)
             else -> {

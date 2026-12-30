@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Cameraswitch
 import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.Eco
 import androidx.compose.material.icons.outlined.Filter
 import androidx.compose.material.icons.outlined.Grain
 import androidx.compose.material.icons.outlined.HdrStrong
@@ -327,7 +328,9 @@ fun ViewfinderScreen(
             activePanel = CameraTopPanel.NONE
         }
         if (settings.captureMode != CaptureMode.PHOTO &&
-            (activePanel == CameraTopPanel.PHOTO_TOOLS || activePanel == CameraTopPanel.SPEKTRA)
+            (activePanel == CameraTopPanel.PHOTO_TOOLS ||
+                activePanel == CameraTopPanel.SPEKTRA ||
+                activePanel == CameraTopPanel.COLOR_SCIENCE)
         ) {
             activePanel = CameraTopPanel.NONE
         }
@@ -532,13 +535,13 @@ fun ViewfinderScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // 1. Pitch-black Top Bar: Tools (Photo) / HDR (Burst) + LUT + NR + GPU + Tonemap
+        // 1. Pitch-black Top Bar: Tools (Photo) / HDR (Burst) + Natural/Vibrant (Photo) + LUT + NR + GPU + Tonemap
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 4.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -576,6 +579,38 @@ fun ViewfinderScreen(
                             CameraTopPanel.NONE
                         } else {
                             CameraTopPanel.PHOTO_TOOLS
+                        }
+                    },
+                )
+            }
+            if (settings.captureMode == CaptureMode.PHOTO) {
+                val colorModeActive = settings.toneMapper == ToneMapperMode.NATURAL ||
+                    settings.toneMapper == ToneMapperMode.VIBRANT
+                val topLabel = if (settings.toneMapper == ToneMapperMode.VIBRANT) {
+                    stringResource(R.string.top_vibrant)
+                } else {
+                    stringResource(R.string.top_natural)
+                }
+                val topIcon = if (settings.toneMapper == ToneMapperMode.VIBRANT) {
+                    Icons.Outlined.AutoAwesome
+                } else {
+                    Icons.Outlined.Eco
+                }
+                TopBarOptionButton(
+                    icon = topIcon,
+                    label = topLabel,
+                    active = activePanel == CameraTopPanel.COLOR_SCIENCE || colorModeActive,
+                    contentDescription = stringResource(R.string.cd_toggle_natural),
+                    testTag = "top_option_natural",
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (activePanel == CameraTopPanel.COLOR_SCIENCE) {
+                            activePanel = CameraTopPanel.NONE
+                        } else {
+                            if (!colorModeActive) {
+                                onSelectToneMapper(ToneMapperMode.NATURAL)
+                            }
+                            activePanel = CameraTopPanel.COLOR_SCIENCE
                         }
                     },
                 )
@@ -1136,6 +1171,14 @@ fun ViewfinderScreen(
                         onSelectMode = onSelectToneMapper,
                         onClose = { activePanel = CameraTopPanel.NONE },
                     )
+                    CameraTopPanel.COLOR_SCIENCE -> ColorScienceOverlay(
+                        activeMode = settings.toneMapper,
+                        onSelectMode = { mode ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectToneMapper(mode)
+                        },
+                        onClose = { activePanel = CameraTopPanel.NONE },
+                    )
                     CameraTopPanel.EXPOSURE -> ExposureWbOverlay(
                         settings = settings,
                         liveIso = telemetry.liveIso,
@@ -1464,6 +1507,7 @@ private fun TopBarOptionButton(
     label: String,
     active: Boolean,
     testTag: String,
+    contentDescription: String = label,
     onClick: () -> Unit,
 ) {
     Column(
@@ -1473,10 +1517,10 @@ private fun TopBarOptionButton(
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .padding(horizontal = 6.dp, vertical = 6.dp)
             .testTag(testTag),
     ) {
-        Icon(icon, contentDescription = label, tint = if (active) CameraYellow else Color.White, modifier = Modifier.size(23.dp))
+        Icon(icon, contentDescription = contentDescription, tint = if (active) CameraYellow else Color.White, modifier = Modifier.size(22.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(

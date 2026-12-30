@@ -26,6 +26,12 @@
     <string name="top_lut">LUT</string>
     <string name="top_nr">NR</string>
     <string name="top_gpu">GPU</string>
+    <string name="top_natural">Natural</string>
+    <string name="top_vibrant">Vibrant</string>
+    <string name="panel_color_science_title">Color Science</string>
+    <string name="color_science_natural_sub">Hasselblad HNCS</string>
+    <string name="color_science_vibrant_sub">Fujifilm color</string>
+    <string name="cd_toggle_natural">Open color science options: Natural and Vibrant</string>
     <string name="panel_hdr_title">HDR Burst &amp; Export</string>
     <string name="panel_photo_tools_title">Photo Pro Tools</string>
     <string name="panel_exposure_title">Exposure &amp; White Balance</string>

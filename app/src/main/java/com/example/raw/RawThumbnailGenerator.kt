@@ -43,6 +43,9 @@ object RawThumbnailGenerator {
                 val (mr, mg, mb) = when (toneMapper) {
                     ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(r, g, b)
                     ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(r, g, b, punchy = true)
+                    ToneMapperMode.CINEMA -> ColorScience.cinemaToneMapRgb(r, g, b)
+                    ToneMapperMode.NATURAL -> ColorScience.naturalToneMapRgb(r, g, b)
+                    ToneMapperMode.VIBRANT -> ColorScience.vibrantToneMapRgb(r, g, b)
                     else -> ColorScience.agxToneMapRgb(r, g, b, punchy = false)
                 }
                 out[dy * outSize + dx] = Color.rgb(
@@ -121,6 +124,8 @@ object RawThumbnailGenerator {
                     ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(lr, lg, lb)
                     ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(lr, lg, lb, punchy = true)
                     ToneMapperMode.CINEMA -> ColorScience.cinemaToneMapRgb(lr, lg, lb)
+                    ToneMapperMode.NATURAL -> ColorScience.naturalToneMapRgb(lr, lg, lb)
+                    ToneMapperMode.VIBRANT -> ColorScience.vibrantToneMapRgb(lr, lg, lb)
                     else -> ColorScience.agxToneMapRgb(lr, lg, lb, punchy = false)
                 }
                 out[dy * outSize + dx] = Color.rgb(
