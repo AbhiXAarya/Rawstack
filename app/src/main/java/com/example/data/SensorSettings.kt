@@ -181,15 +181,16 @@ data class SensorCropRect(
 )
 
 enum class ToneMapperMode(val id: Int, val label: String, val shortLabel: String, val description: String) {
-    AGX(0, "AgX", "AgX", "Troy Sobotka log-domain sigmoid with natural highlight desaturation"),
+    AGX(0, "AgX", "AgX", "Log-domain sigmoid with silky highlight rolloff & subtractive color"),
     AGX_PUNCHY(1, "AgX Punchy", "AgX+", "AgX with deeper toe contrast and vivid midtone separation"),
-    ACES_FILMIC(2, "ACES", "ACES", "Stephen Hill AP1 RRT+ODT cinema curve for wide dynamic range"),
+    ACES_FILMIC(2, "ACES", "ACES", "Gamut-safe AP1 RRT+ODT cinema curve for wide dynamic range"),
     DCP_CURVE(3, "DCP Curve", "DCP", "Applies loaded Adobe .dcp ColorMatrix & ProfileToneCurve"),
-    LINEAR(4, "Neutral", "NEU", "Direct Rec.709 OETF without AgX or ACES curve"),
+    LINEAR(4, "Neutral", "NEU", "Direct Rec.709 OETF without tone curve or color look"),
+    CINEMA(5, "Cinema", "CINE", "ARRI/Fuji-inspired soft shoulder, path-to-white & subtractive dye color"),
     ;
 
     companion object {
-        val CAMERA_PRIMARY = listOf(AGX, ACES_FILMIC, LINEAR)
+        val CAMERA_PRIMARY = listOf(CINEMA, AGX, ACES_FILMIC, LINEAR)
     }
 }
 

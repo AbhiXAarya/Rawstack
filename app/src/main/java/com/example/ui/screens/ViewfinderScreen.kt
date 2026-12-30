@@ -607,7 +607,7 @@ fun ViewfinderScreen(
             )
             TopBarOptionButton(
                 icon = Icons.Outlined.Contrast,
-                label = if (settings.toneMapper == ToneMapperMode.ACES_FILMIC) "ACES" else "AgX",
+                label = settings.toneMapper.shortLabel,
                 active = activePanel == CameraTopPanel.TONEMAP,
                 testTag = "top_option_tonemap",
                 onClick = {

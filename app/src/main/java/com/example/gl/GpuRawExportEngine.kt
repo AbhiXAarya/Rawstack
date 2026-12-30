@@ -278,7 +278,7 @@ uniform highp float uVstAlpha;
 uniform float uLumaNr;
 uniform int uChromaEnabled;
 uniform float uSharpenAmt;
-uniform int uToneMode; // 0=AgX, 1=ACES, 2=Linear, 3=AgX Punchy
+uniform int uToneMode; // 0=AgX, 1=ACES, 2=Linear, 3=AgX Punchy, 4=Cinema
 uniform int uUseLut;
 uniform float uLutMix;
 uniform float uLutSize;
@@ -314,6 +314,21 @@ const mat3 ACES_OUT = mat3(
     -0.53108,  1.10813, -0.07276,
     -0.07367, -0.00605,  1.07602
 );
+const mat3 CINEMA_HUE = mat3(
+     1.045, -0.025,  0.005,
+    -0.025,  1.015, -0.035,
+    -0.020,  0.010,  1.030
+);
+const mat3 CINEMA_INSET = mat3(
+    0.89, 0.04, 0.03,
+    0.07, 0.90, 0.07,
+    0.04, 0.06, 0.90
+);
+const mat3 CINEMA_OUTSET = mat3(
+     1.12889, -0.04791, -0.03390,
+    -0.08434,  1.12048, -0.08434,
+    -0.04455, -0.07257,  1.11824
+);
 
 highp float toVst(highp float y) {
     return 2.0 * sqrt(max(0.0, y * uInvShot + uVstAlpha));
@@ -330,9 +345,31 @@ vec3 agxCurve(vec3 x) {
          - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 
+vec3 cinemaCurve3(vec3 x) {
+    return clamp((x * (1.16 * x + 0.015)) / max(vec3(1e-4), x * (x + 0.46) + 0.058), 0.0, 1.0);
+}
+
+float cinemaCurve1(float x) {
+    return clamp((x * (1.16 * x + 0.015)) / max(1e-4, x * (x + 0.46) + 0.058), 0.0, 1.0);
+}
+
 vec3 mapTone(vec3 col) {
     vec3 c = max(vec3(0.0), col);
+    if (uToneMode == 4) {
+        // ARRI/Fuji-inspired Cinema: dye hue polish -> gamut-safe inset -> soft shoulder -> path-to-white
+        vec3 h = max(vec3(0.0), CINEMA_HUE * c);
+        vec3 ins = max(vec3(0.0), CINEMA_INSET * h);
+        vec3 m = cinemaCurve3(ins);
+        float yM = cinemaCurve1(dot(ins, vec3(0.2126, 0.7152, 0.0722)));
+        float t = clamp((yM - 0.56) / 0.42, 0.0, 1.0);
+        m = mix(m, vec3(yM), t * t * (3.0 - 2.0 * t) * 0.58);
+        return clamp(CINEMA_OUTSET * m, 0.0, 1.0);
+    }
     if (uToneMode == 1) {
+        float peak = max(c.r, max(c.g, c.b));
+        float lPre = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float gRoll = clamp((peak - 0.75) / 1.75, 0.0, 1.0);
+        c = mix(c, vec3(lPre), gRoll * gRoll * 0.18);
         vec3 ac = ACES_IN * c;
         vec3 a = ac * (ac + 0.0245786) - 0.000090537;
         vec3 b = ac * (0.983729 * ac + 0.4329510) + 0.238081;
@@ -341,17 +378,19 @@ vec3 mapTone(vec3 col) {
     if (uToneMode == 2) {
         return clamp(c, 0.0, 1.0);
     }
-    // Exact Troy Sobotka AgX / AgX Punchy matching LiveRawGlRenderer & HdrGlRenderer 1:1
+    // Balanced AgX / AgX Punchy with silky path-to-white highlight rolloff
     vec3 agx = AGX_INSET * c;
     agx = clamp((log2(max(agx, vec3(1e-4))) - (-12.47393)) * 0.06060606, 0.0, 1.0);
     agx = agxCurve(agx);
     bool punchy = (uToneMode == 3);
-    float slope = punchy ? 1.10 : 1.08;
-    float pwr = punchy ? 1.30 : 1.18;
-    float sat = punchy ? 1.40 : 1.28;
+    float slope = punchy ? 1.09 : 1.06;
+    float pwr = punchy ? 1.24 : 1.14;
+    float sat = punchy ? 1.36 : 1.26;
     agx = pow(max(vec3(0.0), agx * slope), vec3(pwr));
     float l = dot(agx, vec3(0.2126, 0.7152, 0.0722));
+    float ptwT = clamp((l - 0.66) / 0.32, 0.0, 1.0);
     agx = max(vec3(0.0), vec3(l) + sat * (agx - vec3(l)));
+    agx = mix(agx, vec3(l), ptwT * ptwT * (3.0 - 2.0 * ptwT) * 0.28);
     agx = AGX_OUTSET * agx;
     return pow(clamp(agx, 0.0, 1.0), vec3(2.2));
 }
@@ -455,17 +494,22 @@ void main() {
 
     vec3 rgb = rec709Oetf(mapTone(vec3(lr, lg, lb)));
 
-    // Punchy vivid look (skipped in Neutral mode for pure RAW -> Rec.709)
+    // Filmic ARRI/Fuji-inspired Rec.709 polish (skipped in Neutral mode)
     if (uToneMode != 2) {
         vec3 sCurve = rgb * rgb * (3.0 - 2.0 * rgb);
-        rgb = mix(rgb, sCurve, 0.18);
+        rgb = mix(rgb, sCurve, 0.10);
         float mx = max(rgb.r, max(rgb.g, rgb.b));
         float mn = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = mx - mn;
         float skin = (rgb.r > rgb.g && rgb.g > rgb.b && (rgb.r - rgb.b) > 0.02)
             ? clamp(((rgb.r - rgb.b) - 0.02) / 0.30, 0.0, 1.0) : 0.0;
-        float vGain = 1.0 + 0.22 * clamp(1.0 - (mx - mn), 0.0, 1.0) * (1.0 - 0.45 * skin);
+        float vGain = 1.0 + 0.20 * clamp(1.0 - sat, 0.0, 1.0) * (1.0 - 0.50 * skin);
         float lV = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
         rgb = clamp(vec3(lV) + (rgb - vec3(lV)) * vGain, 0.0, 1.0);
+        rgb *= (1.0 - 0.085 * sat * sat * (1.0 - 0.55 * skin));
+        float lHi = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        float hiT = clamp((lHi - 0.80) / 0.20, 0.0, 1.0);
+        rgb = clamp(mix(rgb, vec3(lHi), hiT * hiT * (3.0 - 2.0 * hiT) * 0.24), 0.0, 1.0);
     }
 
     // Optional hardware-trilinear 3D .cube LUT
@@ -1228,6 +1272,7 @@ void main() {
                 ToneMapperMode.ACES_FILMIC -> 1
                 ToneMapperMode.LINEAR -> 2
                 ToneMapperMode.AGX_PUNCHY -> 3
+                ToneMapperMode.CINEMA -> 4
                 ToneMapperMode.AGX, ToneMapperMode.DCP_CURVE -> 0
             }
 

@@ -526,7 +526,12 @@ vec3 acesToneMap(vec3 color) {
         -0.53108,  1.10813, -0.07276,
         -0.07367, -0.00605,  1.07602
     );
-    color = ACESInputMat * max(color, vec3(0.0));
+    color = max(color, vec3(0.0));
+    float peak = max(color.r, max(color.g, color.b));
+    float lPre = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    float gRoll = clamp((peak - 0.75) / 1.75, 0.0, 1.0);
+    color = mix(color, vec3(lPre), gRoll * gRoll * 0.18);
+    color = ACESInputMat * color;
     vec3 a = color * (color + 0.0245786) - 0.000090537;
     vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
     color = a / b;
@@ -569,18 +574,55 @@ vec3 agxToneMap(vec3 val, bool punchy) {
     val = agxDefaultContrastApprox(val);
 
     if (punchy) {
-        val = pow(max(val * 1.10, vec3(0.0)), vec3(1.30));
-        vec3 luma = vec3(dot(val, vec3(0.2126, 0.7152, 0.0722)));
-        val = max(luma + 1.40 * (val - luma), vec3(0.0));
+        val = pow(max(val * 1.09, vec3(0.0)), vec3(1.24));
+        float l = dot(val, vec3(0.2126, 0.7152, 0.0722));
+        float ptwT = clamp((l - 0.66) / 0.32, 0.0, 1.0);
+        val = max(vec3(l) + 1.36 * (val - vec3(l)), vec3(0.0));
+        val = mix(val, vec3(l), ptwT * ptwT * (3.0 - 2.0 * ptwT) * 0.28);
     } else {
-        val = pow(max(val * 1.08, vec3(0.0)), vec3(1.18));
-        vec3 luma = vec3(dot(val, vec3(0.2126, 0.7152, 0.0722)));
-        val = max(luma + 1.28 * (val - luma), vec3(0.0));
+        val = pow(max(val * 1.06, vec3(0.0)), vec3(1.14));
+        float l = dot(val, vec3(0.2126, 0.7152, 0.0722));
+        float ptwT = clamp((l - 0.66) / 0.32, 0.0, 1.0);
+        val = max(vec3(l) + 1.26 * (val - vec3(l)), vec3(0.0));
+        val = mix(val, vec3(l), ptwT * ptwT * (3.0 - 2.0 * ptwT) * 0.28);
     }
 
     val = agxOutset * val;
     val = pow(max(vec3(0.0), val), vec3(2.2));
     return clamp(val, 0.0, 1.0);
+}
+
+vec3 cinemaCurve3(vec3 x) {
+    return clamp((x * (1.16 * x + 0.015)) / max(vec3(1e-4), x * (x + 0.46) + 0.058), 0.0, 1.0);
+}
+
+float cinemaCurve1(float x) {
+    return clamp((x * (1.16 * x + 0.015)) / max(1e-4, x * (x + 0.46) + 0.058), 0.0, 1.0);
+}
+
+vec3 cinemaToneMap(vec3 col) {
+    const mat3 CINEMA_HUE = mat3(
+         1.045, -0.025,  0.005,
+        -0.025,  1.015, -0.035,
+        -0.020,  0.010,  1.030
+    );
+    const mat3 CINEMA_INSET = mat3(
+        0.89, 0.04, 0.03,
+        0.07, 0.90, 0.07,
+        0.04, 0.06, 0.90
+    );
+    const mat3 CINEMA_OUTSET = mat3(
+         1.12889, -0.04791, -0.03390,
+        -0.08434,  1.12048, -0.08434,
+        -0.04455, -0.07257,  1.11824
+    );
+    vec3 h = max(vec3(0.0), CINEMA_HUE * max(col, vec3(0.0)));
+    vec3 ins = max(vec3(0.0), CINEMA_INSET * h);
+    vec3 m = cinemaCurve3(ins);
+    float yM = cinemaCurve1(dot(ins, vec3(0.2126, 0.7152, 0.0722)));
+    float t = clamp((yM - 0.56) / 0.42, 0.0, 1.0);
+    m = mix(m, vec3(yM), t * t * (3.0 - 2.0 * t) * 0.58);
+    return clamp(CINEMA_OUTSET * m, 0.0, 1.0);
 }
 
 vec3 applyDcpCurve(vec3 c) {
@@ -636,6 +678,8 @@ void main() {
         mappedLin = acesToneMap(linearRgb);
     } else if (uToneMapper == 3) {
         mappedLin = applyDcpCurve(linearRgb);
+    } else if (uToneMapper == 5) {
+        mappedLin = cinemaToneMap(linearRgb);
     } else {
         mappedLin = clamp(linearRgb, 0.0, 1.0);
     }

@@ -274,8 +274,8 @@ object ColorScience {
     }
 
     /**
-     * Exact Troy Sobotka AgX with inset/outset matrices and balanced filmic contrast/saturation
-     * matched 1:1 with `LiveRawGlRenderer`, `LiveCameraGlRenderer`, `HdrGlRenderer`, and `JpegExporter`.
+     * Exact Troy Sobotka AgX with balanced cinema contrast, softer toe, and silky
+     * path-to-white highlight rolloff matched 1:1 with all GLSL renderers.
      */
     fun agxToneMapRgb(r: Float, g: Float, b: Float, punchy: Boolean = false): Triple<Float, Float, Float> {
         val lr = max(0f, r)
@@ -294,17 +294,22 @@ object ColorScience {
         ag = agxCurve((ln(ag) * invLn2 - minEv) * invSpan)
         ab = agxCurve((ln(ab) * invLn2 - minEv) * invSpan)
 
-        // Filmic AgX look (balanced middle grey, deeper shadows, richer saturation)
-        val slope = if (punchy) 1.10f else 1.08f
-        val power = if (punchy) 1.30f else 1.18f
-        val sat = if (punchy) 1.40f else 1.28f
+        // Balanced filmic AgX look (softer shadow toe, richer midtones, creamy highlights)
+        val slope = if (punchy) 1.09f else 1.06f
+        val power = if (punchy) 1.24f else 1.14f
+        val sat = if (punchy) 1.36f else 1.26f
         ar = max(0f, ar * slope).pow(power)
         ag = max(0f, ag * slope).pow(power)
         ab = max(0f, ab * slope).pow(power)
         val luma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab
+        val ptwT = ((luma - 0.66f) / 0.32f).coerceIn(0f, 1f)
+        val ptw = ptwT * ptwT * (3f - 2f * ptwT) * 0.28f
         ar = max(0f, luma + sat * (ar - luma))
         ag = max(0f, luma + sat * (ag - luma))
         ab = max(0f, luma + sat * (ab - luma))
+        ar += (luma - ar) * ptw
+        ag += (luma - ag) * ptw
+        ab += (luma - ab) * ptw
 
         // AgX Outset matrix + gamma 2.2 decode
         val or = max(0f, 1.19687900f * ar - 0.09802088f * ag - 0.09902974f * ab).pow(2.2f).coerceIn(0f, 1f)
@@ -314,14 +319,62 @@ object ColorScience {
     }
 
     /**
-     * Exact Stephen Hill ACES Filmic RRT + ODT fit with AP1 input/output matrices
-     * matched 1:1 with `LiveRawGlRenderer`, `LiveCameraGlRenderer`, `HdrGlRenderer`,
-     * and `GpuRawExportEngine`.
+     * ARRI/Fuji-inspired Cinema tone mapper:
+     *  1. Subtle row-normalized dye hue conditioning (velvet reds, olive-emerald foliage, cerulean skies).
+     *  2. Gamut-safe inset matrix so bright saturated primaries bend gracefully toward white.
+     *  3. Monotonic filmic toe + long creamy highlight shoulder (1.5+ stops headroom above diffuse white).
+     *  4. Path-to-white highlight desaturation + exact inverse outset matrix.
      */
-    fun acesToneMapRgb(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
+    fun cinemaToneMapRgb(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
         val lr = max(0f, r)
         val lg = max(0f, g)
         val lb = max(0f, b)
+        // Row-normalized subtle dye hue matrix
+        val hr = max(0f,  1.045f * lr - 0.025f * lg - 0.020f * lb)
+        val hg = max(0f, -0.025f * lr + 1.015f * lg + 0.010f * lb)
+        val hb = max(0f,  0.005f * lr - 0.035f * lg + 1.030f * lb)
+        // Gamut-safe inset matrix
+        val ir = 0.89f * hr + 0.07f * hg + 0.04f * hb
+        val ig = 0.04f * hr + 0.90f * hg + 0.06f * hb
+        val ib = 0.03f * hr + 0.07f * hg + 0.90f * hb
+
+        fun filmCurve(x: Float): Float =
+            ((x * (1.16f * x + 0.015f)) / max(1e-4f, x * (x + 0.46f) + 0.058f)).coerceIn(0f, 1f)
+
+        var mr = filmCurve(ir)
+        var mg = filmCurve(ig)
+        var mb = filmCurve(ib)
+        val lumaIn = 0.2126f * ir + 0.7152f * ig + 0.0722f * ib
+        val yMapped = filmCurve(lumaIn)
+        val t = ((yMapped - 0.56f) / 0.42f).coerceIn(0f, 1f)
+        val ptw = t * t * (3f - 2f * t) * 0.58f
+        mr += (yMapped - mr) * ptw
+        mg += (yMapped - mg) * ptw
+        mb += (yMapped - mb) * ptw
+
+        // Exact inverse outset matrix
+        val or = ( 1.12889f * mr - 0.08434f * mg - 0.04455f * mb).coerceIn(0f, 1f)
+        val og = (-0.04791f * mr + 1.12048f * mg - 0.07257f * mb).coerceIn(0f, 1f)
+        val ob = (-0.03390f * mr - 0.08434f * mg + 1.11824f * mb).coerceIn(0f, 1f)
+        return Triple(or, og, ob)
+    }
+
+    /**
+     * Stephen Hill ACES Filmic RRT + ODT fit with pre-ACES highlight gamut compression
+     * to prevent neon blue/red clipping, matched 1:1 with all GLSL renderers.
+     */
+    fun acesToneMapRgb(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
+        var lr = max(0f, r)
+        var lg = max(0f, g)
+        var lb = max(0f, b)
+        val peak = max(lr, max(lg, lb))
+        val lPre = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
+        val gRoll = ((peak - 0.75f) / 1.75f).coerceIn(0f, 1f)
+        val gMix = gRoll * gRoll * 0.18f
+        lr += (lPre - lr) * gMix
+        lg += (lPre - lg) * gMix
+        lb += (lPre - lb) * gMix
+
         // ACESIn (converted from GLSL column-major)
         val xr = 0.59719f * lr + 0.35458f * lg + 0.04823f * lb
         val xg = 0.07600f * lr + 0.90834f * lg + 0.01566f * lb
@@ -344,10 +397,13 @@ object ColorScience {
                 val b = v * (0.983729f * v + 0.4329510f) + 0.238081f
                 (a / max(0.0001f, b)).coerceIn(0f, 1f)
             }
+            ToneMapperMode.CINEMA -> {
+                ((v * (1.16f * v + 0.015f)) / max(1e-4f, v * (v + 0.46f) + 0.058f)).coerceIn(0f, 1f)
+            }
             ToneMapperMode.LINEAR -> v.coerceIn(0f, 1f)
             else -> {
                 val lv = (ln(max(1e-10f, v)) / ln(2f) + 12.47393f) / (4.026069f + 12.47393f)
-                val c = max(0f, agxCurve(lv) * 1.08f).pow(1.18f)
+                val c = max(0f, agxCurve(lv) * 1.06f).pow(1.14f)
                 c.pow(2.2f).coerceIn(0f, 1f)
             }
         }
@@ -394,16 +450,17 @@ object ColorScience {
     }
 
     /**
-     * Baseline vivid, punchyRec.709 polish matched 1:1 with the GLSL shader in LiveRawGlRenderer:
-     *  - Subtle highlight-safe S-curve micro-punch (0.18 blend) for crisp flagship depth.
-     *  - Skin-safe perceptual vibrance (+0.20 on muted colors, tapered on already-saturated tones
-     *    and gentler near warm orange/red skin hues so faces stay natural).
+     * Filmic ARRI/Fuji-inspired Rec.709 color polish matched 1:1 with all GLSL shaders:
+     *  - Gentle non-crushing midtone S-curve (0.10 blend) keeping shadows rich & open.
+     *  - Skin-safe perceptual vibrance (muted colors lift cleanly; portraits stay natural).
+     *  - Subtractive dye density (deepens luminance slightly on vivid non-skin tones like real film).
+     *  - Soft upper-highlight desaturation above 0.80 so bright tones roll off cleanly to white.
      */
     fun applyPunchyVividLook(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
         fun softPunch(x: Float): Float {
             val c = x.coerceIn(0f, 1f)
             val s = c * c * (3f - 2f * c)
-            return c + (s - c) * 0.18f
+            return c + (s - c) * 0.10f
         }
         val pr = softPunch(r)
         val pg = softPunch(g)
@@ -412,17 +469,31 @@ object ColorScience {
         val mx = max(pr, max(pg, pb))
         val mn = min(pr, min(pg, pb))
         val sat = mx - mn
-        // Skin-tone protection: reduce vibrance boost slightly when R > G > B
+        // Skin-tone protection: soften both vibrance and dye darkening on warm skin hues (R > G > B)
         val skinMask = if (pr > pg && pg > pb && (pr - pb) > 0.02f) {
             (((pr - pb) - 0.02f) / 0.30f).coerceIn(0f, 1f)
         } else 0f
-        val vibranceAmt = 0.22f * (1f - sat).coerceIn(0f, 1f) * (1f - 0.45f * skinMask)
+        val vibranceAmt = 0.20f * (1f - sat).coerceIn(0f, 1f) * (1f - 0.50f * skinMask)
         val luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb
         val gain = 1f + vibranceAmt
+        var vr = (luma + (pr - luma) * gain).coerceIn(0f, 1f)
+        var vg = (luma + (pg - luma) * gain).coerceIn(0f, 1f)
+        var vb = (luma + (pb - luma) * gain).coerceIn(0f, 1f)
+
+        // Subtractive dye density (Helmholtz–Kohlrausch luminance darkening on vivid non-skin hues)
+        val density = 1f - 0.085f * sat * sat * (1f - 0.55f * skinMask)
+        vr *= density
+        vg *= density
+        vb *= density
+
+        // Silky Rec.709 highlight shoulder desaturation above 0.80
+        val lOut = 0.2126f * vr + 0.7152f * vg + 0.0722f * vb
+        val hiT = ((lOut - 0.80f) / 0.20f).coerceIn(0f, 1f)
+        val hiRoll = hiT * hiT * (3f - 2f * hiT) * 0.24f
         return Triple(
-            (luma + (pr - luma) * gain).coerceIn(0f, 1f),
-            (luma + (pg - luma) * gain).coerceIn(0f, 1f),
-            (luma + (pb - luma) * gain).coerceIn(0f, 1f),
+            (vr + (lOut - vr) * hiRoll).coerceIn(0f, 1f),
+            (vg + (lOut - vg) * hiRoll).coerceIn(0f, 1f),
+            (vb + (lOut - vb) * hiRoll).coerceIn(0f, 1f),
         )
     }
 

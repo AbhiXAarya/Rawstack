@@ -960,6 +960,7 @@ fun ToneMapOverlay(
                             )
                             Text(
                                 text = when (mode) {
+                                    ToneMapperMode.CINEMA -> "ARRI/Fuji roll-off & color"
                                     ToneMapperMode.ACES_FILMIC -> "Filmic AP1 contrast"
                                     ToneMapperMode.LINEAR -> "Rec.709 only (lighter)"
                                     else -> "Soft highlight roll-off"
@@ -993,6 +994,7 @@ private fun ToneCurveGlyph(
         val path = Path().apply {
             moveTo(0f, h - 2f)
             when (mode) {
+                ToneMapperMode.CINEMA -> cubicTo(w * 0.22f, h * 0.96f, w * 0.48f, h * 0.14f, w, 4f)
                 ToneMapperMode.ACES_FILMIC -> cubicTo(w * 0.25f, h - 2f, w * 0.42f, h * 0.08f, w, 3f)
                 ToneMapperMode.LINEAR -> lineTo(w, 3f)
                 else -> cubicTo(w * 0.30f, h * 0.90f, w * 0.56f, h * 0.22f, w, 5f)

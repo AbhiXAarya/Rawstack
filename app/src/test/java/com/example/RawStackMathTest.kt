@@ -541,4 +541,28 @@ class RawStackMathTest {
         val skinRatio = (kr - kb) / (0.58f - 0.35f)
         assertTrue("Skin tones should boost more gently than cool tones (skin=$skinRatio, sky=$skyRatio)", skinRatio < skyRatio)
     }
+
+    @Test
+    fun cinemaToneMap_preservesNeutralAndRollsOffHighlights() {
+        // Neutral greys remain strictly neutral across shadow, mid, and HDR peak
+        for (v in listOf(0.05f, 0.18f, 0.5f, 1.0f, 3.0f)) {
+            val (r, g, b) = com.example.color.ColorScience.cinemaToneMapRgb(v, v, v)
+            assertEquals(g, r, 0.001f)
+            assertEquals(g, b, 0.001f)
+        }
+        // Monotonic highlight rolloff with silky headroom above 1.0 diffuse white
+        val (_, gMid, _) = com.example.color.ColorScience.cinemaToneMapRgb(0.18f, 0.18f, 0.18f)
+        val (_, gOne, _) = com.example.color.ColorScience.cinemaToneMapRgb(1.0f, 1.0f, 1.0f)
+        val (_, gHdr, _) = com.example.color.ColorScience.cinemaToneMapRgb(2.5f, 2.5f, 2.5f)
+        assertTrue("Mid-grey should land cleanly near 0.18-0.28 linear (got $gMid)", gMid in 0.16f..0.28f)
+        assertTrue("Diffuse white should preserve highlight headroom below 0.90 (got $gOne)", gOne in 0.68f..0.88f)
+        assertTrue("HDR highlight should roll smoothly above white (one=$gOne, hdr=$gHdr)", gHdr > gOne && gHdr <= 1.0f)
+
+        // Path-to-white desaturates strongly overexposed primaries relative to midtones
+        val (mr, mg, mb) = com.example.color.ColorScience.cinemaToneMapRgb(0.8f, 0.2f, 0.1f)
+        val (hr, hg, hb) = com.example.color.ColorScience.cinemaToneMapRgb(4.0f, 1.0f, 0.5f)
+        val midSpread = mr - mb
+        val hdrSpread = hr - hb
+        assertTrue("Overexposed chroma should roll smoothly toward white (mid=$midSpread, hdr=$hdrSpread)", hdrSpread < midSpread)
+    }
 }

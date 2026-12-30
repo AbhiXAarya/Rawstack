@@ -120,6 +120,7 @@ object RawThumbnailGenerator {
                 val (mr, mg, mb) = when (toneMapper) {
                     ToneMapperMode.ACES_FILMIC -> ColorScience.acesToneMapRgb(lr, lg, lb)
                     ToneMapperMode.AGX_PUNCHY -> ColorScience.agxToneMapRgb(lr, lg, lb, punchy = true)
+                    ToneMapperMode.CINEMA -> ColorScience.cinemaToneMapRgb(lr, lg, lb)
                     else -> ColorScience.agxToneMapRgb(lr, lg, lb, punchy = false)
                 }
                 out[dy * outSize + dx] = Color.rgb(

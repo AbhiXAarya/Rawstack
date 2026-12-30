@@ -694,7 +694,12 @@ vec3 acesFilmic(vec3 color) {
         -0.53108,  1.10813, -0.07276,
         -0.07367, -0.00605,  1.07602
     );
-    color = ACESIn * max(color, vec3(0.0));
+    color = max(color, vec3(0.0));
+    float peak = max(color.r, max(color.g, color.b));
+    float lPre = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    float gRoll = clamp((peak - 0.75) / 1.75, 0.0, 1.0);
+    color = mix(color, vec3(lPre), gRoll * gRoll * 0.18);
+    color = ACESIn * color;
     vec3 a = color * (color + 0.0245786) - 0.000090537;
     vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
     return clamp(ACESOut * (a / b), 0.0, 1.0);
@@ -722,12 +727,47 @@ vec3 agxToneMap(vec3 val) {
     val = max(val, vec3(1e-10));
     val = (log2(val) - (-12.47393)) / (4.026069 - (-12.47393));
     val = agxCurve(clamp(val, 0.0, 1.0));
-    // Filmic AgX look: restores rich contrast & saturation while keeping mid-grey exposure balanced
-    val = pow(max(val * 1.08, vec3(0.0)), vec3(1.18));
+    // Balanced filmic AgX look with silky path-to-white highlight rolloff
+    val = pow(max(val * 1.06, vec3(0.0)), vec3(1.14));
     float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
-    val = max(vec3(luma) + 1.28 * (val - vec3(luma)), vec3(0.0));
+    float ptwT = clamp((luma - 0.66) / 0.32, 0.0, 1.0);
+    val = max(vec3(luma) + 1.26 * (val - vec3(luma)), vec3(0.0));
+    val = mix(val, vec3(luma), ptwT * ptwT * (3.0 - 2.0 * ptwT) * 0.28);
     val = agxOutset * val;
     return clamp(pow(max(val, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+}
+
+vec3 cinemaCurve3(vec3 x) {
+    return clamp((x * (1.16 * x + 0.015)) / max(vec3(1e-4), x * (x + 0.46) + 0.058), 0.0, 1.0);
+}
+
+float cinemaCurve1(float x) {
+    return clamp((x * (1.16 * x + 0.015)) / max(1e-4, x * (x + 0.46) + 0.058), 0.0, 1.0);
+}
+
+vec3 cinemaToneMap(vec3 col) {
+    const mat3 CINEMA_HUE = mat3(
+         1.045, -0.025,  0.005,
+        -0.025,  1.015, -0.035,
+        -0.020,  0.010,  1.030
+    );
+    const mat3 CINEMA_INSET = mat3(
+        0.89, 0.04, 0.03,
+        0.07, 0.90, 0.07,
+        0.04, 0.06, 0.90
+    );
+    const mat3 CINEMA_OUTSET = mat3(
+         1.12889, -0.04791, -0.03390,
+        -0.08434,  1.12048, -0.08434,
+        -0.04455, -0.07257,  1.11824
+    );
+    vec3 h = max(vec3(0.0), CINEMA_HUE * max(col, vec3(0.0)));
+    vec3 ins = max(vec3(0.0), CINEMA_INSET * h);
+    vec3 m = cinemaCurve3(ins);
+    float yM = cinemaCurve1(dot(ins, vec3(0.2126, 0.7152, 0.0722)));
+    float t = clamp((yM - 0.56) / 0.42, 0.0, 1.0);
+    m = mix(m, vec3(yM), t * t * (3.0 - 2.0 * t) * 0.58);
+    return clamp(CINEMA_OUTSET * m, 0.0, 1.0);
 }
 
 void main() {
@@ -776,25 +816,30 @@ void main() {
     if (useBypass) {
         displayRgb = linearToRec709(clamp(recLin, 0.0, 1.0));
     } else {
-        vec3 mapped = (uToneMapper == 2) ? acesFilmic(recLin)
+        vec3 mapped = (uToneMapper == 5) ? cinemaToneMap(recLin)
+                    : (uToneMapper == 2) ? acesFilmic(recLin)
                     : (uToneMapper == 0) ? agxToneMap(recLin)
                     : clamp(recLin, 0.0, 1.0);
         displayRgb = linearToRec709(mapped);
 
-        // Universal punchy vivid Rec.709 polish (skipped in Neutral mode for pure RAW -> Rec.709)
+        // Filmic ARRI/Fuji-inspired Rec.709 polish (skipped in Neutral mode)
         if (uToneMapper != 4) {
             vec3 pc = clamp(displayRgb, 0.0, 1.0);
             vec3 ps = pc * pc * (3.0 - 2.0 * pc);
-            displayRgb = mix(pc, ps, 0.18);
+            displayRgb = mix(pc, ps, 0.10);
             float mxC = max(displayRgb.r, max(displayRgb.g, displayRgb.b));
             float mnC = min(displayRgb.r, min(displayRgb.g, displayRgb.b));
             float satC = mxC - mnC;
             float skinMask = (displayRgb.r > displayRgb.g && displayRgb.g > displayRgb.b && (displayRgb.r - displayRgb.b) > 0.02)
                 ? clamp(((displayRgb.r - displayRgb.b) - 0.02) / 0.30, 0.0, 1.0)
                 : 0.0;
-            float vibAmt = 0.22 * clamp(1.0 - satC, 0.0, 1.0) * (1.0 - 0.45 * skinMask);
+            float vibAmt = 0.20 * clamp(1.0 - satC, 0.0, 1.0) * (1.0 - 0.50 * skinMask);
             float yVib = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
             displayRgb = clamp(mix(vec3(yVib), displayRgb, 1.0 + vibAmt), 0.0, 1.0);
+            displayRgb *= (1.0 - 0.085 * satC * satC * (1.0 - 0.55 * skinMask));
+            float lHi = dot(displayRgb, vec3(0.2126, 0.7152, 0.0722));
+            float hiT = clamp((lHi - 0.80) / 0.20, 0.0, 1.0);
+            displayRgb = clamp(mix(displayRgb, vec3(lHi), hiT * hiT * (3.0 - 2.0 * hiT) * 0.24), 0.0, 1.0);
         }
 
         if (uSpektraBypassLut == 0 && uHasLut == 1 && uLutStrength > 0.001) {
