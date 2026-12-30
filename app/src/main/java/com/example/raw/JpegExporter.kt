@@ -114,6 +114,26 @@ object JpegExporter {
         return POW22_LUT[(v * POW22_MAX_IDX).toInt()]
     }
 
+    private var cachedExportBitmap: Bitmap? = null
+    private val exportBitmapLock = Any()
+
+    private class CountingOutputStream(private val out: java.io.OutputStream) : java.io.OutputStream() {
+        var byteCount: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            out.write(b)
+            byteCount++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            byteCount += len
+        }
+
+        override fun flush() = out.flush()
+    }
+
     fun exportToMediaStore(
         context: Context,
         stacked: StackedHdrResult,
@@ -131,6 +151,16 @@ object JpegExporter {
 
         val effectiveLut = if (SpektraEffectsProcessor.shouldBypassCubeLut(settings)) null else activeLut
         var usedBackend = "CPU"
+        var spektraAppliedOnGpu = false
+        val reuseSlot: Bitmap? = synchronized(exportBitmapLock) {
+            cachedExportBitmap?.takeIf {
+                !it.isRecycled &&
+                    it.isMutable &&
+                    it.width == stacked.bayerWidth &&
+                    it.height == stacked.bayerHeight &&
+                    it.config == Bitmap.Config.ARGB_8888
+            }
+        }
         val renderedBmp: Bitmap = if (useFullResBayer) {
             try {
                 val (rendered, _) = renderBestFullRes(
@@ -139,10 +169,25 @@ object JpegExporter {
                     activeLut = effectiveLut,
                     context = context,
                     onNightProgress = onNightProgress,
+                    reuseBitmap = reuseSlot,
                 )
                 usedBackend = lastRenderBackend
+                spektraAppliedOnGpu = lastRenderAppliedSpektra
+                if (rendered.isMutable && rendered.config == Bitmap.Config.ARGB_8888) {
+                    synchronized(exportBitmapLock) {
+                        val prev = cachedExportBitmap
+                        if (prev !== rendered) {
+                            if (prev != null && !prev.isRecycled) prev.recycle()
+                            cachedExportBitmap = rendered
+                        }
+                    }
+                }
                 rendered
             } catch (_: OutOfMemoryError) {
+                synchronized(exportBitmapLock) {
+                    cachedExportBitmap?.takeIf { !it.isRecycled }?.recycle()
+                    cachedExportBitmap = null
+                }
                 System.gc()
                 usedBackend = "CPU-FB"
                 renderFromPreviewRgb(stacked, settings, effectiveLut)
@@ -150,26 +195,20 @@ object JpegExporter {
         } else {
             renderFromPreviewRgb(stacked, settings, effectiveLut)
         }
-        val bmp: Bitmap = if (SpektraEffectsProcessor.isActive(settings)) {
+        val isCachedBmp = synchronized(exportBitmapLock) { renderedBmp === cachedExportBitmap }
+        val bmp: Bitmap = if (!spektraAppliedOnGpu && SpektraEffectsProcessor.isActive(settings)) {
             SpektraEffectsProcessor.applyToBitmap(renderedBmp, settings).also {
-                if (it !== renderedBmp && !renderedBmp.isRecycled) renderedBmp.recycle()
+                if (it !== renderedBmp && !isCachedBmp && !renderedBmp.isRecycled) renderedBmp.recycle()
             }
         } else {
             renderedBmp
         }
+        val shouldRecycleBmp = !synchronized(exportBitmapLock) { bmp === cachedExportBitmap }
         val t1 = System.nanoTime()
 
         val w = bmp.width
         val h = bmp.height
-        val (bytes, usedQuality) = encodeAdaptiveJpeg(
-            bitmap = bmp,
-            minBytes = TARGET_MIN_BYTES,
-            maxBytes = TARGET_MAX_BYTES,
-            initialQuality = quality.coerceIn(90, 100),
-        )
-        bmp.recycle()
-        val t2 = System.nanoTime()
-
+        val usedQuality = quality.coerceIn(82, 100)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val displayName = "RAWSTACK_${stamp}_HDR_${stacked.frameCount}F.jpg"
 
@@ -189,10 +228,20 @@ object JpegExporter {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: error("Could not create MediaStore entry for JPEG export.")
 
-        resolver.openOutputStream(uri)?.use { stream ->
-            stream.write(bytes)
-            stream.flush()
-        } ?: error("Failed to open output stream for $displayName")
+        var writtenBytes = 0L
+        var t2 = t1
+        try {
+            resolver.openOutputStream(uri)?.use { rawStream ->
+                val counting = CountingOutputStream(java.io.BufferedOutputStream(rawStream, 256 * 1024))
+                val ok = bmp.compress(Bitmap.CompressFormat.JPEG, usedQuality, counting)
+                counting.flush()
+                t2 = System.nanoTime()
+                if (!ok) error("JPEG compression failed for $displayName")
+                writtenBytes = counting.byteCount
+            } ?: error("Failed to open output stream for $displayName")
+        } finally {
+            if (shouldRecycleBmp && !bmp.isRecycled) bmp.recycle()
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
@@ -200,16 +249,19 @@ object JpegExporter {
         }
         val t3 = System.nanoTime()
         lastRenderBackend = usedBackend
-        onStageTiming?.invoke(
-            (t1 - t0) / 1_000_000L,
-            (t2 - t1) / 1_000_000L,
-            (t3 - t2) / 1_000_000L,
+        val renderMs = (t1 - t0) / 1_000_000L
+        val encodeMs = (t2 - t1) / 1_000_000L
+        val writeMs = (t3 - t2) / 1_000_000L
+        android.util.Log.i(
+            "JpegExport",
+            "saved ${w}x${h} backend=$usedBackend render=${renderMs}ms encode+stream=${encodeMs}ms finalize=${writeMs}ms size=${writtenBytes}B reused=${reuseSlot != null}",
         )
+        onStageTiming?.invoke(renderMs, encodeMs, writeMs)
 
         JpegExportResult(
             displayName = displayName,
             uriString = uri.toString(),
-            fileSizeBytes = bytes.size.toLong(),
+            fileSizeBytes = writtenBytes,
             width = w,
             height = h,
             jpegQuality = usedQuality,
@@ -258,13 +310,19 @@ object JpegExporter {
      *
      * Returns `(bitmap, usedHardwareAccel)`.
      */
+    @Volatile
+    var lastRenderAppliedSpektra: Boolean = false
+        private set
+
     internal fun renderBestFullRes(
         stacked: StackedHdrResult,
         settings: SensorSettings,
         activeLut: CubeLut3D?,
         context: Context? = null,
         onNightProgress: ((tileIndex: Int, totalTiles: Int) -> Unit)? = null,
+        reuseBitmap: Bitmap? = null,
     ): Pair<Bitmap, Boolean> {
+        lastRenderAppliedSpektra = false
         if (settings.nightModeEnabled && context != null && NightOnnxDenoiser.isModelAvailable(context)) {
             val nightBmp = NightOnnxDenoiser.renderFullRes(
                 context = context,
@@ -278,9 +336,10 @@ object JpegExporter {
                 return nightBmp to true
             }
         }
-        val gpuBmp = com.example.gl.GpuRawExportEngine.renderFullRes(stacked, settings, activeLut)
+        val gpuBmp = com.example.gl.GpuRawExportEngine.renderFullRes(stacked, settings, activeLut, reuseBitmap = reuseBitmap)
         return if (gpuBmp != null) {
-            lastRenderBackend = "GPU"
+            lastRenderBackend = if (com.example.gl.GpuRawExportEngine.lastRenderRetried) "GPU-R" else "GPU"
+            lastRenderAppliedSpektra = com.example.gl.GpuRawExportEngine.lastAppliedSpektra
             gpuBmp to true
         } else {
             lastRenderBackend = "CPU"

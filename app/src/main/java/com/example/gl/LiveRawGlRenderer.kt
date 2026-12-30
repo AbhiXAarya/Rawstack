@@ -17,6 +17,15 @@ import javax.microedition.khronos.opengles.GL10
  * Packed real Camera2 Bayer RAW frame delivered directly to the GPU shader for
  * real-time RAW -> Rec.709 preview when the user toggles the top-bar GPU icon.
  */
+data class LiveRawColorMeta(
+    val colorMatrix1: FloatArray,
+    val colorMatrix2: FloatArray?,
+    val forwardMatrix1: FloatArray?,
+    val forwardMatrix2: FloatArray?,
+    val illuminant1: Int,
+    val illuminant2: Int,
+)
+
 data class LiveRawFramePacket(
     val rg8Bytes: ByteArray, // 2 bytes per pixel: R = DN & 0xFF, G = (DN >> 8) & 0xFF
     val width: Int,
@@ -28,6 +37,13 @@ data class LiveRawFramePacket(
     val camToRec709: FloatArray, // 3x3 row-major
     val sensorOrientationDeg: Int,
     val mirrorHorizontal: Boolean,
+    val frameIso: Int = 0,
+    val frameExposureNs: Long = 0L,
+    val isoMin: Int = 50,
+    val isoMax: Int = 3200,
+    val expMinNs: Long = 100_000L,
+    val expMaxNs: Long = 1_000_000_000L,
+    val colorMeta: LiveRawColorMeta? = null,
 )
 
 data class LiveRawPreviewParams(
@@ -93,6 +109,25 @@ class LiveRawGlRenderer(
     private var whiteLevel = 4095f
     private var wbGains = floatArrayOf(1.6f, 1.0f, 1.5f)
     private var camTo709ColMajor = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    private var packetWbGains = floatArrayOf(1.6f, 1.0f, 1.5f)
+    private var packetCamTo709ColMajor = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    private var packetFrameIso = 0
+    private var packetFrameExposureNs = 0L
+    private var packetIsoMin = 50
+    private var packetIsoMax = 3200
+    private var packetExpMinNs = 100_000L
+    private var packetExpMaxNs = 1_000_000_000L
+    private var packetColorMeta: LiveRawColorMeta? = null
+
+    // Instant UI-driven overrides rendered immediately against the current GPU RAW texture
+    @Volatile private var liveAutoExposure = true
+    @Volatile private var liveManualIso = 100
+    @Volatile private var liveManualShutterNs = 10_000_000L
+    @Volatile private var liveAutoWb = true
+    @Volatile private var liveWbKelvin = 5500
+    @Volatile private var liveWbTint = 0f
+    private val wbOverrideDirty = AtomicBoolean(false)
+
     private var rotationDeg = 90
     private var mirrorX = false
 
@@ -145,6 +180,41 @@ class LiveRawGlRenderer(
     fun submitRawFrame(packet: LiveRawFramePacket) {
         pendingRaw = packet
         rawDirty.set(true)
+        onRequestRender()
+    }
+
+    /**
+     * Immediately reflects manual ISO / Shutter speed changes on the current GPU RAW frame
+     * using exact EV ratio compensation until Camera2 delivers the matching hardware frame.
+     */
+    fun setLiveExposure(autoExposure: Boolean, manualIso: Int, manualShutterNs: Long) {
+        val clampedIso = manualIso.coerceIn(50, 3200)
+        val clampedShutter = manualShutterNs.coerceIn(100_000L, 4_000_000_000L)
+        if (liveAutoExposure == autoExposure &&
+            liveManualIso == clampedIso &&
+            liveManualShutterNs == clampedShutter
+        ) return
+        liveAutoExposure = autoExposure
+        liveManualIso = clampedIso
+        liveManualShutterNs = clampedShutter
+        onRequestRender()
+    }
+
+    /**
+     * Immediately applies manual WB Kelvin & Tint gains (+ color matrix) directly in the GPU shader
+     * without waiting for a new Camera2 capture request or RAW frame round-trip.
+     */
+    fun setLiveWhiteBalance(autoWb: Boolean, kelvin: Int, tint: Float) {
+        val clampedK = kelvin.coerceIn(2500, 9000)
+        val clampedT = tint.coerceIn(-50f, 50f)
+        if (liveAutoWb == autoWb &&
+            liveWbKelvin == clampedK &&
+            kotlin.math.abs(liveWbTint - clampedT) < 0.01f
+        ) return
+        liveAutoWb = autoWb
+        liveWbKelvin = clampedK
+        liveWbTint = clampedT
+        wbOverrideDirty.set(true)
         onRequestRender()
     }
 
@@ -224,6 +294,9 @@ class LiveRawGlRenderer(
         if (rawDirty.compareAndSet(true, false)) {
             pendingRaw?.let { uploadRawPacket(it) }
         }
+        if (wbOverrideDirty.compareAndSet(true, false)) {
+            applyWbStateOnGlThread()
+        }
         if (lutDirty.compareAndSet(true, false)) {
             uploadLut(pendingLut)
         }
@@ -263,7 +336,20 @@ class LiveRawGlRenderer(
         GLES30.glUniform3fv(uLutMax, 1, lutMax, 0)
         GLES30.glUniform1f(uChromaNr, p.chromaDenoiseStrength)
         GLES30.glUniform1f(uLumaNr, p.luminanceDenoiseStrength)
-        GLES30.glUniform1f(uExposureGain, p.exposureGain)
+        var effectiveExposureGain = p.exposureGain
+        if (!liveAutoExposure && packetFrameIso > 0 && packetFrameExposureNs > 0L) {
+            val targetIso = liveManualIso.coerceIn(packetIsoMin, packetIsoMax.coerceAtMost(3200))
+            val targetExp = liveManualShutterNs.coerceIn(packetExpMinNs, packetExpMaxNs)
+            val curEv = packetFrameIso.toDouble() * packetFrameExposureNs.toDouble()
+            val tgtEv = targetIso.toDouble() * targetExp.toDouble()
+            if (curEv > 0.0) {
+                val ratio = (tgtEv / curEv).toFloat()
+                // Snap cleanly to 1.0 once the real sensor frame matches target within ~6%
+                val comp = if (kotlin.math.abs(ratio - 1.0f) < 0.06f) 1.0f else ratio.coerceIn(0.0625f, 16.0f)
+                effectiveExposureGain *= comp
+            }
+        }
+        GLES30.glUniform1f(uExposureGain, effectiveExposureGain)
         GLES30.glUniform1i(uRotation, rotationDeg)
         GLES30.glUniform1i(uMirrorX, if (mirrorX) 1 else 0)
         GLES30.glUniform2f(uCropScale, cropX, cropY)
@@ -298,17 +384,25 @@ class LiveRawGlRenderer(
         cfaPattern = pkt.cfaPattern
         blackLevel = pkt.blackLevel.copyOf(4)
         whiteLevel = pkt.whiteLevel.coerceAtLeast(255f)
-        wbGains = pkt.wbGains.copyOf(3)
+        packetWbGains = pkt.wbGains.copyOf(3)
+        packetFrameIso = pkt.frameIso
+        packetFrameExposureNs = pkt.frameExposureNs
+        packetIsoMin = pkt.isoMin.coerceAtLeast(1)
+        packetIsoMax = pkt.isoMax.coerceAtLeast(packetIsoMin)
+        packetExpMinNs = pkt.expMinNs.coerceAtLeast(1L)
+        packetExpMaxNs = pkt.expMaxNs.coerceAtLeast(packetExpMinNs)
+        pkt.colorMeta?.let { packetColorMeta = it }
         rotationDeg = pkt.sensorOrientationDeg
         mirrorX = pkt.mirrorHorizontal
 
         // Row-major -> GLSL column-major
         val m = if (pkt.camToRec709.size >= 9) pkt.camToRec709 else ColorScience.identity3x3()
-        camTo709ColMajor = floatArrayOf(
+        packetCamTo709ColMajor = floatArrayOf(
             m[0], m[3], m[6],
             m[1], m[4], m[7],
             m[2], m[5], m[8],
         )
+        applyWbStateOnGlThread()
 
         var buf = rawUploadBuffer
         if (buf == null || buf.capacity() < needed) {
@@ -326,6 +420,35 @@ class LiveRawGlRenderer(
         )
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
         hasRaw = true
+    }
+
+    private fun applyWbStateOnGlThread() {
+        if (liveAutoWb) {
+            wbGains = packetWbGains
+            camTo709ColMajor = packetCamTo709ColMajor
+            return
+        }
+        val wb = ColorScience.kelvinTintToWbGains(liveWbKelvin, liveWbTint)
+        wbGains = wb
+        val meta = packetColorMeta
+        if (meta != null) {
+            val m = ColorScience.buildUniversalCameraToRec709Matrix(
+                colorMatrix1 = meta.colorMatrix1,
+                colorMatrix2 = meta.colorMatrix2,
+                forwardMatrix1 = meta.forwardMatrix1,
+                forwardMatrix2 = meta.forwardMatrix2,
+                illuminant1 = meta.illuminant1,
+                illuminant2 = meta.illuminant2,
+                wbGains = wb,
+            )
+            camTo709ColMajor = floatArrayOf(
+                m[0], m[3], m[6],
+                m[1], m[4], m[7],
+                m[2], m[5], m[8],
+            )
+        } else {
+            camTo709ColMajor = packetCamTo709ColMajor
+        }
     }
 
     private fun uploadLut(lut: CubeLut3D?) {

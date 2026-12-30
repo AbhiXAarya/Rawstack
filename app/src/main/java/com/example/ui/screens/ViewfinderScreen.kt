@@ -95,6 +95,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.camera.Camera2RawController
 import com.example.camera.CameraStatus
@@ -137,6 +140,7 @@ fun ViewfinderScreen(
     activeCubeLut: CubeLut3D?,
     importedLuts: List<ImportedLutEntry>,
     isProcessing: Boolean,
+    isCapturing: Boolean = false,
     processingProgress: Float,
     processingLabel: String,
     cameraNotice: String?,
@@ -167,6 +171,8 @@ fun ViewfinderScreen(
     onRecallPreset: (Int) -> Unit,
     onUpdateExposure: (autoOn: Boolean, iso: Int, shutterNs: Long) -> Unit,
     onUpdateWhiteBalance: (autoOn: Boolean, kelvin: Int, tint: Float) -> Unit,
+    onPreviewExposure: (autoOn: Boolean, iso: Int, shutterNs: Long) -> Unit = { _, _, _ -> },
+    onPreviewWhiteBalance: (autoOn: Boolean, kelvin: Int, tint: Float) -> Unit = { _, _, _ -> },
     onBindLiveRawRenderer: (LiveRawGlRenderer?) -> Unit,
     onUpdateNoiseReduction: (
         temporalOn: Boolean,
@@ -238,6 +244,7 @@ fun ViewfinderScreen(
     )
 
     val canHardwareCapture = hasCameraPermission && telemetry.status == CameraStatus.PREVIEWING
+    val shutterBusy = isCapturing || telemetry.status == CameraStatus.CAPTURING_BURST
 
     fun triggerCaptureNow() {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -260,7 +267,7 @@ fun ViewfinderScreen(
     }
 
     fun startShutterSequence() {
-        if (isProcessing) return
+        if (shutterBusy) return
         if (countdownSeconds > 0) {
             countdownSeconds = 0
             return
@@ -410,17 +417,42 @@ fun ViewfinderScreen(
         }
     }
 
-    LaunchedEffect(hasCameraPermission, textureRef) {
-        val st = textureRef
-        if (hasCameraPermission && st != null && telemetry.status == CameraStatus.IDLE) {
-            cameraController.openCamera(st, settings)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumeTick by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    cameraController.closeCamera()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    resumeTick += 1
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onBindLiveRawRenderer(null)
+            cameraController.closeCamera()
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            onBindLiveRawRenderer(null)
-            cameraController.closeCamera()
+    LaunchedEffect(hasCameraPermission, textureRef, resumeTick) {
+        val st = textureRef ?: return@LaunchedEffect
+        val released = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            runCatching { st.isReleased }.getOrDefault(false)
+        if (released) {
+            textureRef = null
+            return@LaunchedEffect
+        }
+        val curStatus = cameraController.telemetry.value.status
+        if (hasCameraPermission &&
+            (curStatus == CameraStatus.IDLE || curStatus == CameraStatus.ERROR)
+        ) {
+            cameraController.openCamera(st, settings)
         }
     }
 
@@ -1110,6 +1142,8 @@ fun ViewfinderScreen(
                         liveExposureNs = telemetry.liveExposureNs,
                         onUpdateExposure = onUpdateExposure,
                         onUpdateWhiteBalance = onUpdateWhiteBalance,
+                        onPreviewExposure = onPreviewExposure,
+                        onPreviewWhiteBalance = onPreviewWhiteBalance,
                         onClose = { activePanel = CameraTopPanel.NONE },
                     )
                     CameraTopPanel.SPEKTRA -> SpektraPanelOverlay(
@@ -1251,6 +1285,8 @@ fun ViewfinderScreen(
             liveExposureNs = telemetry.liveExposureNs,
             onUpdateExposure = onUpdateExposure,
             onUpdateWhiteBalance = onUpdateWhiteBalance,
+            onPreviewExposure = onPreviewExposure,
+            onPreviewWhiteBalance = onPreviewWhiteBalance,
         )
 
         // 3. Pitch-black Bottom Mode Strip (Burst, Photo, Portrait) + Shutter Deck
@@ -1331,7 +1367,7 @@ fun ViewfinderScreen(
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null,
-                            enabled = !isProcessing,
+                            enabled = !shutterBusy,
                         ) { startShutterSequence() }
                         .testTag("shutter_button"),
                     contentAlignment = Alignment.Center,

@@ -115,6 +115,22 @@ class Camera2RawController(private val context: Context) {
     @Volatile
     private var lastIso: Int = 100
 
+    // Small timestamp ring buffer so each live RAW ImageReader frame knows its exact ISO & shutter
+    private val frameMetaLock = Any()
+    private val frameMetaTs = LongArray(12)
+    private val frameMetaIso = IntArray(12)
+    private val frameMetaExp = LongArray(12)
+    private var frameMetaHead = 0
+
+    private val previewUpdateRunnable = Runnable {
+        val (gen, device, session) = synchronized(stateLock) {
+            Triple(openGeneration, cameraDevice, captureSession)
+        }
+        if (device != null && session != null) {
+            startPreview(gen, device, session, hasRawTarget = (rawReader != null))
+        }
+    }
+
     @Volatile
     private var currentZoomRatio: Float = 1.0f
 
@@ -187,6 +203,35 @@ class Camera2RawController(private val context: Context) {
 
     fun updateSettings(settings: SensorSettings) {
         currentSettings = settings
+        if (_telemetry.value.status == CameraStatus.PREVIEWING) {
+            applySettingsToPreview()
+        }
+    }
+
+    /**
+     * Coalesced live update for manual ISO / shutter drags so hardware registers update cleanly
+     * without flooding setRepeatingRequest on every touch event.
+     */
+    fun previewManualExposure(autoEnabled: Boolean, iso: Int, shutterNs: Long) {
+        currentSettings = currentSettings.copy(
+            autoExposureEnabled = autoEnabled,
+            manualIso = iso.coerceIn(50, 3200),
+            manualShutterNs = shutterNs.coerceIn(100_000L, 4_000_000_000L),
+        )
+        if (_telemetry.value.status == CameraStatus.PREVIEWING) {
+            applySettingsToPreview()
+        }
+    }
+
+    /**
+     * Coalesced live update for manual WB / Tint drags so hardware AWB/gains match the GPU preview.
+     */
+    fun previewManualWhiteBalance(autoEnabled: Boolean, kelvin: Int, tint: Float) {
+        currentSettings = currentSettings.copy(
+            autoWhiteBalanceEnabled = autoEnabled,
+            whiteBalanceKelvin = kelvin.coerceIn(2500, 9000),
+            whiteBalanceTint = tint.coerceIn(-50f, 50f),
+        )
         if (_telemetry.value.status == CameraStatus.PREVIEWING) {
             applySettingsToPreview()
         }
@@ -439,8 +484,11 @@ class Camera2RawController(private val context: Context) {
                     runCatching { device.close() }
                     synchronized(stateLock) {
                         if (openGeneration == gen) {
-                            cameraDevice = null
-                            captureSession = null
+                            closeCameraLocked()
+                            _telemetry.value = _telemetry.value.copy(
+                                status = CameraStatus.IDLE,
+                                lastError = null,
+                            )
                         }
                     }
                 }
@@ -449,8 +497,7 @@ class Camera2RawController(private val context: Context) {
                     runCatching { device.close() }
                     synchronized(stateLock) {
                         if (openGeneration == gen) {
-                            cameraDevice = null
-                            captureSession = null
+                            closeCameraLocked()
                             _telemetry.value = _telemetry.value.copy(
                                 status = CameraStatus.ERROR,
                                 lastError = "Camera2 error code $error",
@@ -654,11 +701,19 @@ class Camera2RawController(private val context: Context) {
                     ) {
                         if (openGeneration != gen) return
                         runCatching {
-                            result.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME)?.let {
-                                lastExposureNs = it
-                            }
-                            result.get(TotalCaptureResult.SENSOR_SENSITIVITY)?.let {
-                                lastIso = it
+                            val resExp = result.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME)
+                            val resIso = result.get(TotalCaptureResult.SENSOR_SENSITIVITY)
+                            val resTs = result.get(TotalCaptureResult.SENSOR_TIMESTAMP)
+                            if (resExp != null) lastExposureNs = resExp
+                            if (resIso != null) lastIso = resIso
+                            if (resTs != null && resIso != null && resExp != null) {
+                                synchronized(frameMetaLock) {
+                                    val idx = frameMetaHead
+                                    frameMetaTs[idx] = resTs
+                                    frameMetaIso[idx] = resIso
+                                    frameMetaExp[idx] = resExp
+                                    frameMetaHead = (idx + 1) % frameMetaTs.size
+                                }
                             }
                             runCatching { result.get(TotalCaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) }
                                 .getOrNull()
@@ -701,14 +756,9 @@ class Camera2RawController(private val context: Context) {
     }
 
     private fun applySettingsToPreview() {
-        postToBg {
-            val (gen, device, session) = synchronized(stateLock) {
-                Triple(openGeneration, cameraDevice, captureSession)
-            }
-            if (device != null && session != null) {
-                startPreview(gen, device, session, hasRawTarget = (rawReader != null))
-            }
-        }
+        val h = bgHandler ?: return
+        h.removeCallbacks(previewUpdateRunnable)
+        h.post(previewUpdateRunnable)
     }
 
     private fun applyFocusToBuilder(builder: CaptureRequest.Builder, settings: SensorSettings) {
@@ -765,8 +815,9 @@ class Camera2RawController(private val context: Context) {
             val evMult = 2.0.pow(settings.evBias.toDouble())
             val rawExp = (settings.manualShutterNs * evMult).toLong()
             val exp = if (expRange != null) rawExp.coerceIn(expRange.lower, expRange.upper) else rawExp
-            val iso = if (isoRange != null) settings.manualIso.coerceIn(isoRange.lower, isoRange.upper)
-            else settings.manualIso
+            val manualIso = settings.manualIso.coerceIn(50, 3200)
+            val iso = if (isoRange != null) manualIso.coerceIn(isoRange.lower, isoRange.upper.coerceAtMost(3200))
+            else manualIso
             runCatching { builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp) }
             runCatching { builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso) }
         }
@@ -864,6 +915,11 @@ class Camera2RawController(private val context: Context) {
     private fun attachLiveRawPreviewListener(reader: ImageReader) {
         val chars = currentCharacteristics ?: return
         val handler = ensureThread() ?: return
+        var cachedMeta: RawBurstMetadata? = null
+        var cachedMetaW = -1
+        var cachedMetaH = -1
+        var cachedCamTo709: FloatArray? = null
+        var cachedWbKey = ""
         runCatching {
             reader.setOnImageAvailableListener({ r ->
                 val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
@@ -871,7 +927,8 @@ class Camera2RawController(private val context: Context) {
                     if (isCapturing || !liveRawPreviewEnabled) return@setOnImageAvailableListener
                     val cb = liveRawCallback ?: return@setOnImageAvailableListener
                     val now = System.currentTimeMillis()
-                    if (now - lastLiveRawPushMs < 45L) return@setOnImageAvailableListener
+                    val minIntervalMs = if (com.example.gl.GpuRawExportEngine.isRendering) 220L else 45L
+                    if (now - lastLiveRawPushMs < minIntervalMs) return@setOnImageAvailableListener
                     lastLiveRawPushMs = now
 
                     val planes = img.planes
@@ -985,21 +1042,41 @@ class Camera2RawController(private val context: Context) {
                         }
                     }
 
-                    val meta = extractMetadata(chars, null, srcW, srcH, currentSettings)
-                    val wb = if (currentSettings.autoWhiteBalanceEnabled) {
+                    val s = currentSettings
+                    val existingMeta = cachedMeta
+                    val meta: RawBurstMetadata = if (existingMeta != null && cachedMetaW == srcW && cachedMetaH == srcH) {
+                        existingMeta
+                    } else {
+                        extractMetadata(chars, null, srcW, srcH, s).also {
+                            cachedMeta = it
+                            cachedMetaW = srcW
+                            cachedMetaH = srcH
+                            cachedCamTo709 = null
+                        }
+                    }
+                    val wb = if (s.autoWhiteBalanceEnabled) {
                         ColorScience.safeWbGainsFromNeutral(lastNeutral)
                     } else {
-                        ColorScience.kelvinTintToWbGains(currentSettings.whiteBalanceKelvin, currentSettings.whiteBalanceTint)
+                        ColorScience.kelvinTintToWbGains(s.whiteBalanceKelvin, s.whiteBalanceTint)
                     }
-                    val camTo709 = ColorScience.buildUniversalCameraToRec709Matrix(
-                        colorMatrix1 = meta.colorMatrix1,
-                        colorMatrix2 = meta.colorMatrix2,
-                        forwardMatrix1 = meta.forwardMatrix1,
-                        forwardMatrix2 = meta.forwardMatrix2,
-                        illuminant1 = meta.calibrationIlluminant1,
-                        illuminant2 = meta.calibrationIlluminant2,
-                        wbGains = wb,
-                    )
+                    val wbKey = "${((wb[0] * 100f).toInt())}:${((wb[1] * 100f).toInt())}:${((wb[2] * 100f).toInt())}"
+                    val existingMat = cachedCamTo709
+                    val camTo709: FloatArray = if (existingMat != null && cachedWbKey == wbKey) {
+                        existingMat
+                    } else {
+                        ColorScience.buildUniversalCameraToRec709Matrix(
+                            colorMatrix1 = meta.colorMatrix1,
+                            colorMatrix2 = meta.colorMatrix2,
+                            forwardMatrix1 = meta.forwardMatrix1,
+                            forwardMatrix2 = meta.forwardMatrix2,
+                            illuminant1 = meta.calibrationIlluminant1,
+                            illuminant2 = meta.calibrationIlluminant2,
+                            wbGains = wb,
+                        ).also {
+                            cachedCamTo709 = it
+                            cachedWbKey = wbKey
+                        }
+                    }
 
                     if (currentSettings.histogramEnabled) {
                         _liveHistogram.value = computeLiveRawHistogram(
@@ -1011,6 +1088,21 @@ class Camera2RawController(private val context: Context) {
                             wl = meta.whiteLevel,
                         )
                     }
+
+                    val imgTs = img.timestamp
+                    var frameIso = lastIso
+                    var frameExpNs = lastExposureNs
+                    synchronized(frameMetaLock) {
+                        for (i in frameMetaTs.indices) {
+                            if (frameMetaTs[i] == imgTs && frameMetaIso[i] > 0 && frameMetaExp[i] > 0L) {
+                                frameIso = frameMetaIso[i]
+                                frameExpNs = frameMetaExp[i]
+                                break
+                            }
+                        }
+                    }
+                    val isoRange = runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) }.getOrNull()
+                    val expRange = runCatching { chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) }.getOrNull()
 
                     cb(
                         LiveRawFramePacket(
@@ -1024,6 +1116,20 @@ class Camera2RawController(private val context: Context) {
                             camToRec709 = camTo709,
                             sensorOrientationDeg = sensorOrientationDeg,
                             mirrorHorizontal = (lensFacing == CameraCharacteristics.LENS_FACING_FRONT),
+                            frameIso = frameIso,
+                            frameExposureNs = frameExpNs,
+                            isoMin = isoRange?.lower ?: 50,
+                            isoMax = (isoRange?.upper ?: 3200).coerceAtMost(3200),
+                            expMinNs = expRange?.lower ?: 100_000L,
+                            expMaxNs = expRange?.upper ?: 1_000_000_000L,
+                            colorMeta = com.example.gl.LiveRawColorMeta(
+                                colorMatrix1 = meta.colorMatrix1,
+                                colorMatrix2 = meta.colorMatrix2,
+                                forwardMatrix1 = meta.forwardMatrix1,
+                                forwardMatrix2 = meta.forwardMatrix2,
+                                illuminant1 = meta.calibrationIlluminant1,
+                                illuminant2 = meta.calibrationIlluminant2,
+                            ),
                         ),
                     )
                 } catch (t: Throwable) {
@@ -1262,7 +1368,7 @@ class Camera2RawController(private val context: Context) {
         val baseExp = ((if (settings.autoExposureEnabled) lastExposureNs else settings.manualShutterNs) * evMultBias)
             .toLong()
             .coerceIn(100_000L, 1_000_000_000L)
-        val baseIso = (if (settings.autoExposureEnabled) lastIso else settings.manualIso)
+        val baseIso = (if (settings.autoExposureEnabled) lastIso else settings.manualIso.coerceIn(50, 3200))
             .coerceIn(50, 12800)
         val handler = ensureThread()
             ?: return Result.failure(IllegalStateException("Camera background thread unavailable."))

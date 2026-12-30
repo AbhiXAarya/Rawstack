@@ -25,9 +25,9 @@ data class LivePreviewParams(
 
 /**
  * Real-Time OpenGL ES 3.2 Camera2 GPU Preview Renderer.
- * Receives live camera frames as `GL_TEXTURE_EXTERNAL_OES` via `SurfaceTexture` and runs:
+ * Receives already tone-mapped, display-referred camera frames from the hardware ISP as
+ * `GL_TEXTURE_EXTERNAL_OES` via `SurfaceTexture` and runs:
  *  - Optional YCbCr Chroma + Edge-Preserving Luminance denoise preview pass
- *  - Real-time AgX or ACES Filmic tone mapping
  *  - Real-time 33³ `.cube` 3D LUT trilinear grading (`GL_TEXTURE_3D`)
  * Toggling `gpuPreviewEnabled = false` bypasses grading for instant A/B inspection.
  */
@@ -65,7 +65,6 @@ class LiveCameraGlRenderer(
     private var uLutTex = -1
     private var uTexMatrix = -1
     private var uBypass = -1
-    private var uToneMapper = -1
     private var uHasLut = -1
     private var uLutStrength = -1
     private var uLutSize = -1
@@ -186,7 +185,6 @@ class LiveCameraGlRenderer(
 
         GLES30.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
         GLES30.glUniform1i(uBypass, if (p.gpuPreviewEnabled) 0 else 1)
-        GLES30.glUniform1i(uToneMapper, p.toneMapperId)
         GLES30.glUniform1i(uHasLut, if (hasLut) 1 else 0)
         GLES30.glUniform1f(uLutStrength, p.lutStrength)
         GLES30.glUniform1f(uLutSize, lutSize.toFloat())
@@ -229,7 +227,6 @@ class LiveCameraGlRenderer(
         uLutTex = GLES30.glGetUniformLocation(program, "uCubeLutTex")
         uTexMatrix = GLES30.glGetUniformLocation(program, "uTexMatrix")
         uBypass = GLES30.glGetUniformLocation(program, "uBypass")
-        uToneMapper = GLES30.glGetUniformLocation(program, "uToneMapper")
         uHasLut = GLES30.glGetUniformLocation(program, "uHasLut")
         uLutStrength = GLES30.glGetUniformLocation(program, "uLutStrength")
         uLutSize = GLES30.glGetUniformLocation(program, "uLutSize")
@@ -300,7 +297,6 @@ uniform samplerExternalOES uCameraTex;
 uniform sampler3D uCubeLutTex;
 
 uniform int uBypass;
-uniform int uToneMapper; // 0=AgX, 2=ACES
 uniform int uHasLut;
 uniform float uLutStrength;
 uniform float uLutSize;
@@ -309,19 +305,6 @@ uniform vec3 uLutMax;
 uniform float uChromaNr;
 uniform float uLumaNr;
 uniform vec2 uTexelSize;
-
-vec3 srgbToLinear(vec3 c) {
-    vec3 lo = c / 12.92;
-    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-    return mix(lo, hi, step(vec3(0.04045), c));
-}
-
-vec3 linearToSrgb(vec3 c) {
-    vec3 cl = clamp(c, 0.0, 1.0);
-    vec3 lo = cl * 12.92;
-    vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - 0.055;
-    return mix(lo, hi, step(vec3(0.0031308), cl));
-}
 
 vec3 rgbToYcbcr(vec3 c) {
     float y  = dot(c, vec3(0.299, 0.587, 0.114));
@@ -339,53 +322,6 @@ vec3 ycbcrToRgb(vec3 ycc) {
         y - 0.344 * cb - 0.714 * cr,
         y + 1.773 * cb
     ), 0.0, 1.0);
-}
-
-vec3 acesFilmic(vec3 color) {
-    const mat3 ACESIn = mat3(
-        0.59719, 0.07600, 0.02840,
-        0.35458, 0.90834, 0.13383,
-        0.04823, 0.01566, 0.83777
-    );
-    const mat3 ACESOut = mat3(
-         1.60475, -0.10208, -0.00327,
-        -0.53108,  1.10813, -0.07276,
-        -0.07367, -0.00605,  1.07602
-    );
-    color = ACESIn * max(color, vec3(0.0));
-    vec3 a = color * (color + 0.0245786) - 0.000090537;
-    vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
-    return clamp(ACESOut * (a / b), 0.0, 1.0);
-}
-
-vec3 agxCurve(vec3 x) {
-    vec3 x2 = x * x;
-    vec3 x4 = x2 * x2;
-    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4
-         - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
-}
-
-vec3 agxToneMap(vec3 val) {
-    const mat3 agxInset = mat3(
-        0.84247906, 0.04232824, 0.04237565,
-        0.07843360, 0.87846864, 0.07843360,
-        0.07922375, 0.07916613, 0.87914297
-    );
-    const mat3 agxOutset = mat3(
-         1.19687900, -0.05289685, -0.05297163,
-        -0.09802088,  1.15190313, -0.09804345,
-        -0.09902974, -0.09896118,  1.15107368
-    );
-    val = agxInset * max(val, vec3(0.0));
-    val = max(val, vec3(1e-10));
-    val = (log2(val) - (-12.47393)) / (4.026069 - (-12.47393));
-    val = agxCurve(clamp(val, 0.0, 1.0));
-    // Filmic AgX look: restores rich contrast & saturation while keeping mid-grey exposure balanced
-    val = pow(max(val * 1.08, vec3(0.0)), vec3(1.18));
-    float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
-    val = max(vec3(luma) + 1.28 * (val - vec3(luma)), vec3(0.0));
-    val = agxOutset * val;
-    return clamp(pow(max(val, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
 }
 
 void main() {
@@ -418,10 +354,9 @@ void main() {
         src = ycbcrToRgb(vec3(yOut, uvOut));
     }
 
-    // Apply AgX or ACES Filmic tone mapping in linear domain
-    vec3 lin = srgbToLinear(src) * 1.12;
-    vec3 mappedLin = (uToneMapper == 2) ? acesFilmic(lin) : agxToneMap(lin);
-    vec3 displayRgb = linearToSrgb(mappedLin);
+    // Hardware ISP preview frames are already tone-mapped and display-referred sRGB;
+    // do NOT apply a second linear boost or AgX/ACES curve (avoids double tone-mapping).
+    vec3 displayRgb = clamp(src, 0.0, 1.0);
 
     // Apply active 3D .cube LUT via trilinear sampler3D with half-texel inset
     if (uHasLut == 1 && uLutStrength > 0.001) {

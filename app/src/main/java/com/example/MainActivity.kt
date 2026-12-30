@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
                         activeCubeLut = studioState.activeCubeLut,
                         importedLuts = importedLuts,
                         isProcessing = studioState.isProcessing,
+                        isCapturing = studioState.isCapturing,
                         processingProgress = studioState.processingProgress,
                         processingLabel = studioState.processingLabel,
                         cameraNotice = cameraNotice,
@@ -151,6 +152,12 @@ class MainActivity : ComponentActivity() {
                         },
                         onUpdateWhiteBalance = { autoOn, kelvin, tint ->
                             viewModel.updateWhiteBalance(autoOn, kelvin, tint)
+                        },
+                        onPreviewExposure = { autoOn, iso, shutterNs ->
+                            viewModel.previewExposure(autoOn, iso, shutterNs)
+                        },
+                        onPreviewWhiteBalance = { autoOn, kelvin, tint ->
+                            viewModel.previewWhiteBalance(autoOn, kelvin, tint)
                         },
                         onBindLiveRawRenderer = { renderer -> viewModel.bindLiveRawRenderer(renderer) },
                         onUpdateNoiseReduction = { tOn, tAmt, cOn, cAmt, lOn, lAmt ->

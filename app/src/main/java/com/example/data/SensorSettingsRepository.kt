@@ -148,7 +148,7 @@ class SensorSettingsRepository(private val context: Context) {
                     AspectRatioOption.valueOf(prefs[Keys.ASPECT_RATIO] ?: AspectRatioOption.RATIO_4_3.name)
                 }.getOrDefault(AspectRatioOption.RATIO_4_3),
                 autoExposureEnabled = prefs[Keys.AE_ENABLED] ?: true,
-                manualIso = (prefs[Keys.MANUAL_ISO] ?: 100).coerceIn(50, 12800),
+                manualIso = (prefs[Keys.MANUAL_ISO] ?: 100).coerceIn(50, 3200),
                 manualShutterNs = (prefs[Keys.MANUAL_SHUTTER_NS] ?: 10_000_000L).coerceIn(100_000L, 4_000_000_000L),
                 autoWhiteBalanceEnabled = prefs[Keys.AWB_ENABLED] ?: true,
                 whiteBalanceKelvin = (prefs[Keys.WB_KELVIN] ?: 5500).coerceIn(2500, 9000),
@@ -294,7 +294,7 @@ class SensorSettingsRepository(private val context: Context) {
 
     suspend fun updateExposure(autoEnabled: Boolean, iso: Int, shutterNs: Long) = edit { prefs ->
         prefs[Keys.AE_ENABLED] = autoEnabled
-        prefs[Keys.MANUAL_ISO] = iso.coerceIn(50, 12800)
+        prefs[Keys.MANUAL_ISO] = iso.coerceIn(50, 3200)
         prefs[Keys.MANUAL_SHUTTER_NS] = shutterNs.coerceIn(100_000L, 4_000_000_000L)
     }
 
@@ -360,7 +360,7 @@ class SensorSettingsRepository(private val context: Context) {
         prefs[Keys.ASPECT_RATIO] = preset.aspectRatio.name
         prefs[Keys.TONE_MAPPER] = preset.toneMapper.name
         prefs[Keys.AE_ENABLED] = preset.autoExposureEnabled
-        prefs[Keys.MANUAL_ISO] = preset.manualIso.coerceIn(50, 12800)
+        prefs[Keys.MANUAL_ISO] = preset.manualIso.coerceIn(50, 3200)
         prefs[Keys.MANUAL_SHUTTER_NS] = preset.manualShutterNs.coerceIn(100_000L, 4_000_000_000L)
         prefs[Keys.EV_BIAS] = preset.evBias.coerceIn(-3f, 3f)
         prefs[Keys.AWB_ENABLED] = preset.autoWhiteBalanceEnabled

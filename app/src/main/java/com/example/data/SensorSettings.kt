@@ -123,7 +123,7 @@ data class CameraPreset(
                     aspectRatio = runCatching { AspectRatioOption.valueOf(map["ar"] ?: "RATIO_4_3") }.getOrDefault(AspectRatioOption.RATIO_4_3),
                     toneMapper = runCatching { ToneMapperMode.valueOf(map["tm"] ?: "AGX") }.getOrDefault(ToneMapperMode.AGX),
                     autoExposureEnabled = map["ae"]?.toBooleanStrictOrNull() ?: true,
-                    manualIso = (map["iso"]?.toIntOrNull() ?: 100).coerceIn(50, 12800),
+                    manualIso = (map["iso"]?.toIntOrNull() ?: 100).coerceIn(50, 3200),
                     manualShutterNs = (map["sh"]?.toLongOrNull() ?: 10_000_000L).coerceIn(100_000L, 4_000_000_000L),
                     evBias = (map["ev"]?.toFloatOrNull() ?: 0f).coerceIn(-3f, 3f),
                     autoWhiteBalanceEnabled = map["awb"]?.toBooleanStrictOrNull() ?: true,
@@ -340,15 +340,15 @@ object ShutterPresets {
 }
 
 object IsoPresets {
-    val ALL = listOf(50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1200, 1600, 2400, 3200, 6400)
+    val ALL = listOf(50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1200, 1600, 2400, 3200)
 
     /**
      * Steps ISO by [delta] (default ±50, e.g. 100 ↔ 150 ↔ 200).
      * Snaps cleanly to the nearest multiple of 50 when coming from an arbitrary AE value.
      */
     fun stepBy50(currentIso: Int, delta: Int): Int {
-        val snapped = ((currentIso.coerceIn(50, 12800) + 25) / 50) * 50
-        return (snapped + delta).coerceIn(50, 12800)
+        val snapped = ((currentIso.coerceIn(50, 3200) + 25) / 50) * 50
+        return (snapped + delta).coerceIn(50, 3200)
     }
 }
 
