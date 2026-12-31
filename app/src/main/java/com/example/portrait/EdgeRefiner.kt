@@ -2,37 +2,26 @@ package com.example.portrait
 
 import android.graphics.Bitmap
 import com.example.raw.ParallelExec
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Fast RGB-guided Joint Bilateral Edge Refiner for Portrait segmentation masks
- * and monocular depth maps.
+ * High-precision RGB Color-Covariance Guided Filter & Alpha Matting Refiner
+ * for Portrait cutouts and monocular depth maps (He, Sun & Tang, TPAMI 2013).
  *
- * Optimized for mobile big.LITTLE (MediaTek Dimensity 7200 / Vivo T3):
- *  - Precomputed 512-entry `exp(-x)` LUT replaces millions of libm `exp()` calls.
- *  - Both separable horizontal & vertical passes run across [ParallelExec.parallelRows].
+ * Compared to separable bilateral filtering:
+ *  - Eliminates cross-shaped blur smears on curved shoulders, ears, and stray hair.
+ *  - Solves the local 3x3 RGB linear model `q = a^T * I + b` so hair wisps and leaf
+ *    gaps snap cleanly onto the true high-res RGB silhouette.
+ *  - Runs in O(N) time independent of filter radius using sliding-window box sums
+ *    parallelized across [ParallelExec.parallelRows].
  */
 object EdgeRefiner {
 
-    private const val EXP_LUT_MAX = 8.0f
-    private const val EXP_LUT_SIZE = 512
-    private const val EXP_LUT_SCALE = (EXP_LUT_SIZE - 1) / EXP_LUT_MAX
-    private val EXP_NEG_LUT: FloatArray = FloatArray(EXP_LUT_SIZE) { i ->
-        exp(-(i.toFloat() / EXP_LUT_SCALE))
-    }
-
-    private fun fastExpNeg(x: Float): Float {
-        if (x >= EXP_LUT_MAX) return 0f
-        if (x <= 0f) return 1f
-        return EXP_NEG_LUT[(x * EXP_LUT_SCALE).toInt()]
-    }
-
     /**
-     * Reusable downscaled RGB guide shared across mask and depth edge-refinement passes
-     * so the full-res 12 MP source bitmap is only downscaled and unpacked once.
+     * Reusable downscaled RGB guide shared across mask and depth refinement passes
+     * so the full-res source bitmap is only downscaled and unpacked once.
      */
     class RgbGuide internal constructor(
         val width: Int,
@@ -40,9 +29,16 @@ object EdgeRefiner {
         internal val r: FloatArray,
         internal val g: FloatArray,
         internal val b: FloatArray,
+        // Precomputed quadratic terms for fast O(1) covariance computation
+        internal val rr: FloatArray,
+        internal val rg: FloatArray,
+        internal val rb: FloatArray,
+        internal val gg: FloatArray,
+        internal val gb: FloatArray,
+        internal val bb: FloatArray,
     )
 
-    fun buildGuide(guideBitmap: Bitmap, maxGuideEdge: Int = 512): RgbGuide? {
+    fun buildGuide(guideBitmap: Bitmap, maxGuideEdge: Int = 768): RgbGuide? {
         if (guideBitmap.isRecycled) return null
         val srcW = guideBitmap.width.coerceAtLeast(1)
         val srcH = guideBitmap.height.coerceAtLeast(1)
@@ -65,33 +61,73 @@ object EdgeRefiner {
         val guideR = FloatArray(count)
         val guideG = FloatArray(count)
         val guideB = FloatArray(count)
+        val rr = FloatArray(count)
+        val rg = FloatArray(count)
+        val rb = FloatArray(count)
+        val gg = FloatArray(count)
+        val gb = FloatArray(count)
+        val bb = FloatArray(count)
         val inv255 = 1f / 255f
+
         ParallelExec.parallelRows(gh, minRowsForParallel = 64) { yStart, yEnd ->
             val start = yStart * gw
             val end = yEnd * gw
             for (i in start until end) {
                 val px = pixels[i]
-                guideR[i] = ((px ushr 16) and 0xFF) * inv255
-                guideG[i] = ((px ushr 8) and 0xFF) * inv255
-                guideB[i] = (px and 0xFF) * inv255
+                val r = ((px ushr 16) and 0xFF) * inv255
+                val g = ((px ushr 8) and 0xFF) * inv255
+                val b = (px and 0xFF) * inv255
+                guideR[i] = r
+                guideG[i] = g
+                guideB[i] = b
+                rr[i] = r * r
+                rg[i] = r * g
+                rb[i] = r * b
+                gg[i] = g * g
+                gb[i] = g * b
+                bb[i] = b * b
             }
         }
-        return RgbGuide(gw, gh, guideR, guideG, guideB)
+        return RgbGuide(gw, gh, guideR, guideG, guideB, rr, rg, rb, gg, gb, bb)
     }
 
     /**
-     * Refines a normalized `[0..1]` single-channel [map] (`mapW × mapH`) using a
-     * downscaled RGB guide derived from [guideBitmap].
+     * Convenience wrapper for testing or standalone guide arrays (pure Kotlin, no Bitmap).
+     */
+    internal fun buildGuideFromRgb(
+        width: Int,
+        height: Int,
+        r: FloatArray,
+        g: FloatArray,
+        b: FloatArray,
+    ): RgbGuide {
+        val count = width * height
+        val rr = FloatArray(count)
+        val rg = FloatArray(count)
+        val rb = FloatArray(count)
+        val gg = FloatArray(count)
+        val gb = FloatArray(count)
+        val bb = FloatArray(count)
+        for (i in 0 until count) {
+            val rv = r[i]; val gv = g[i]; val bv = b[i]
+            rr[i] = rv * rv; rg[i] = rv * gv; rb[i] = rv * bv
+            gg[i] = gv * gv; gb[i] = gv * bv; bb[i] = bv * bv
+        }
+        return RgbGuide(width, height, r, g, b, rr, rg, rb, gg, gb, bb)
+    }
+
+    /**
+     * Backward-compatible entry point delegating to RGB Guided Filter.
      */
     fun refineWithRgbJointBilateral(
         map: FloatArray,
         mapW: Int,
         mapH: Int,
         guideBitmap: Bitmap,
-        maxGuideEdge: Int = 512,
-        radius: Int = 4,
-        sigmaColor: Float = 0.085f,
-        sigmaSpace: Float = 3.2f,
+        maxGuideEdge: Int = 768,
+        radius: Int = 6,
+        sigmaColor: Float = 0.06f,
+        @Suppress("UNUSED_PARAMETER") sigmaSpace: Float = 3.2f,
         isMask: Boolean = false,
     ): Triple<FloatArray, Int, Int> {
         if (mapW <= 1 || mapH <= 1 || map.isEmpty() || guideBitmap.isRecycled) {
@@ -105,112 +141,283 @@ object EdgeRefiner {
             guide = guide,
             radius = radius,
             sigmaColor = sigmaColor,
-            sigmaSpace = sigmaSpace,
             isMask = isMask,
         )
     }
 
     /**
-     * Refines a normalized `[0..1]` single-channel [map] using a prebuilt [RgbGuide]
-     * (bit-for-bit identical math, zero duplicate bitmap downscale/unpack).
+     * Refines a normalized `[0..1]` single-channel [map] using the 3x3 RGB Color Guided Filter.
+     *
+     * When [isMask] is true, runs a gentle hair-preserving soft stretch over `[0.06..0.94]`
+     * (never crushes wispy hair strands like the old `[0.18..0.82]` hard S-curve).
      */
     fun refineWithGuide(
         map: FloatArray,
         mapW: Int,
         mapH: Int,
         guide: RgbGuide,
-        radius: Int = 4,
-        sigmaColor: Float = 0.085f,
-        sigmaSpace: Float = 3.2f,
+        radius: Int = 6,
+        sigmaColor: Float = 0.06f,
+        @Suppress("UNUSED_PARAMETER") sigmaSpace: Float = 3.2f,
         isMask: Boolean = false,
+        epsOverride: Float? = null,
     ): Triple<FloatArray, Int, Int> {
         if (mapW <= 1 || mapH <= 1 || map.isEmpty()) {
             return Triple(map, mapW, mapH)
         }
+        val eps = (epsOverride ?: (sigmaColor * sigmaColor)).coerceAtLeast(1e-5f)
+        val src = resampleBilinear(map, mapW, mapH, guide.width, guide.height)
+        val refined = guidedFilterRgb(guide, src, radius.coerceIn(1, 16), eps)
+        if (isMask) {
+            val count = refined.size
+            ParallelExec.parallelRows(guide.height, minRowsForParallel = 64) { yStart, yEnd ->
+                val s = yStart * guide.width
+                val e = min(count, yEnd * guide.width)
+                for (i in s until e) {
+                    refined[i] = softHairAlpha(refined[i])
+                }
+            }
+        }
+        return Triple(refined, guide.width, guide.height)
+    }
 
-        val gw = guide.width
-        val gh = guide.height
-        val count = gw * gh
-        val guideR = guide.r
-        val guideG = guide.g
-        val guideB = guide.b
+    /**
+     * Two-stage coarse-to-fine Guided Filter for portrait hair/clothing cutouts:
+     *  1. Coarse pass (`radius=7, eps=0.004`) eliminates 256px ML Kit stair-stepping and snaps
+     *     broad contours (shoulders, arms, head) onto true RGB edges.
+     *  2. Fine pass (`radius=2, eps=0.0008`) recovers crisp wispy hair strands, ear edges,
+     *     glasses frames, and gaps between foliage/arms.
+     */
+    fun refineMaskMultiScale(
+        rawMask: FloatArray,
+        mapW: Int,
+        mapH: Int,
+        guide: RgbGuide,
+    ): Triple<FloatArray, Int, Int> {
+        if (mapW <= 1 || mapH <= 1 || rawMask.isEmpty()) {
+            return Triple(rawMask, mapW, mapH)
+        }
+        val upsampled = resampleBilinear(rawMask, mapW, mapH, guide.width, guide.height)
+        val cleaned = cleanupMaskIslandsAndHoles(upsampled, guide.width, guide.height)
+        val coarse = guidedFilterRgb(guide, cleaned, radius = 7, eps = 0.0042f)
+        val fine = guidedFilterRgb(guide, coarse, radius = 2, eps = 0.00085f)
+        val trimmed = trimIsolatedMaskFringe(fine, guide.width, guide.height)
 
-        val src = resampleBilinear(map, mapW, mapH, gw, gh)
-        val temp = FloatArray(count)
+        val w = guide.width
+        val count = w * guide.height
+        ParallelExec.parallelRows(guide.height, minRowsForParallel = 64) { yStart, yEnd ->
+            val s = yStart * w
+            val e = min(count, yEnd * w)
+            for (i in s until e) {
+                trimmed[i] = softHairAlpha(trimmed[i])
+            }
+        }
+        return Triple(trimmed, w, guide.height)
+    }
+
+    /**
+     * Exact O(N) 3x3 Color-Covariance Guided Filter.
+     */
+    internal fun guidedFilterRgb(
+        guide: RgbGuide,
+        p: FloatArray,
+        radius: Int,
+        eps: Float,
+    ): FloatArray {
+        val w = guide.width
+        val h = guide.height
+        val count = w * h
+        val scratch = FloatArray(count)
+
+        val iR = guide.r
+        val iG = guide.g
+        val iB = guide.b
+
+        // Local means of guide channels
+        val meanR = boxMean(iR, w, h, radius, scratch)
+        val meanG = boxMean(iG, w, h, radius, scratch)
+        val meanB = boxMean(iB, w, h, radius, scratch)
+
+        // Local means of quadratic guide channels -> symmetric 3x3 covariance matrix
+        val meanRR = boxMean(guide.rr, w, h, radius, scratch)
+        val meanRG = boxMean(guide.rg, w, h, radius, scratch)
+        val meanRB = boxMean(guide.rb, w, h, radius, scratch)
+        val meanGG = boxMean(guide.gg, w, h, radius, scratch)
+        val meanGB = boxMean(guide.gb, w, h, radius, scratch)
+        val meanBB = boxMean(guide.bb, w, h, radius, scratch)
+
+        // Local mean of input map and cross-products with guide channels
+        val meanP = boxMean(p, w, h, radius, scratch)
+        val prod = FloatArray(count)
+        for (i in 0 until count) prod[i] = iR[i] * p[i]
+        val meanRP = boxMean(prod, w, h, radius, scratch)
+        for (i in 0 until count) prod[i] = iG[i] * p[i]
+        val meanGP = boxMean(prod, w, h, radius, scratch)
+        for (i in 0 until count) prod[i] = iB[i] * p[i]
+        val meanBP = boxMean(prod, w, h, radius, scratch)
+
+        val aR = FloatArray(count)
+        val aG = FloatArray(count)
+        val aB = FloatArray(count)
+        val bBuf = FloatArray(count)
+
+        ParallelExec.parallelRows(h, minRowsForParallel = 64) { yStart, yEnd ->
+            val s = yStart * w
+            val e = min(count, yEnd * w)
+            for (i in s until e) {
+                val mr = meanR[i]; val mg = meanG[i]; val mb = meanB[i]
+                val mp = meanP[i]
+
+                // Symmetric covariance matrix Sigma + eps * I
+                val sRR = meanRR[i] - mr * mr + eps
+                val sRG = meanRG[i] - mr * mg
+                val sRB = meanRB[i] - mr * mb
+                val sGG = meanGG[i] - mg * mg + eps
+                val sGB = meanGB[i] - mg * mb
+                val sBB = meanBB[i] - mb * mb + eps
+
+                val cR = meanRP[i] - mr * mp
+                val cG = meanGP[i] - mg * mp
+                val cB = meanBP[i] - mb * mp
+
+                // Analytic 3x3 symmetric cofactor inverse
+                val coRR = sGG * sBB - sGB * sGB
+                val coRG = -(sRG * sBB - sRB * sGB)
+                val coRB = sRG * sGB - sRB * sGG
+                val coGG = sRR * sBB - sRB * sRB
+                val coGB = -(sRR * sGB - sRG * sRB)
+                val coBB = sRR * sGG - sRG * sRG
+
+                val det = sRR * coRR + sRG * coRG + sRB * coRB
+                val invDet = if (det > 1e-12f) 1f / det else 0f
+
+                val ar = (coRR * cR + coRG * cG + coRB * cB) * invDet
+                val ag = (coRG * cR + coGG * cG + coGB * cB) * invDet
+                val ab = (coRB * cR + coGB * cG + coBB * cB) * invDet
+
+                aR[i] = ar
+                aG[i] = ag
+                aB[i] = ab
+                bBuf[i] = mp - (ar * mr + ag * mg + ab * mb)
+            }
+        }
+
+        val meanAR = boxMean(aR, w, h, radius, scratch)
+        val meanAG = boxMean(aG, w, h, radius, scratch)
+        val meanAB = boxMean(aB, w, h, radius, scratch)
+        val meanBias = boxMean(bBuf, w, h, radius, scratch)
+
         val out = FloatArray(count)
-
-        val invTwoSigmaColorSq = 1f / (2f * sigmaColor * sigmaColor).coerceAtLeast(1e-5f)
-        val invTwoSigmaSpaceSq = 1f / (2f * sigmaSpace * sigmaSpace).coerceAtLeast(1e-5f)
-        val spatialW = FloatArray(radius * 2 + 1) { d ->
-            val dx = (d - radius).toFloat()
-            exp(-(dx * dx) * invTwoSigmaSpaceSq)
+        ParallelExec.parallelRows(h, minRowsForParallel = 64) { yStart, yEnd ->
+            val s = yStart * w
+            val e = min(count, yEnd * w)
+            for (i in s until e) {
+                out[i] = (meanAR[i] * iR[i] + meanAG[i] * iG[i] + meanAB[i] * iB[i] + meanBias[i]).coerceIn(0f, 1f)
+            }
         }
+        return out
+    }
 
-        // Pass 1: Parallel horizontal RGB-guided joint bilateral filter
-        ParallelExec.parallelRows(gh, minRowsForParallel = 64) { yStart, yEnd ->
+    /**
+     * Separable O(N) sliding-window box average (exact border clamping, zero radius cost).
+     */
+    private fun boxMean(
+        src: FloatArray,
+        w: Int,
+        h: Int,
+        radius: Int,
+        temp: FloatArray,
+    ): FloatArray {
+        val dst = FloatArray(w * h)
+        // Horizontal pass: src -> temp
+        ParallelExec.parallelRows(h, minRowsForParallel = 64) { yStart, yEnd ->
             for (y in yStart until yEnd) {
-                val rowOff = y * gw
-                for (x in 0 until gw) {
-                    val cIdx = rowOff + x
-                    val cr = guideR[cIdx]
-                    val cg = guideG[cIdx]
-                    val cb = guideB[cIdx]
-                    var sum = 0f
-                    var wSum = 0f
-
-                    val x0 = max(0, x - radius)
-                    val x1 = min(gw - 1, x + radius)
-                    for (nx in x0..x1) {
-                        val nIdx = rowOff + nx
-                        val dr = guideR[nIdx] - cr
-                        val dg = guideG[nIdx] - cg
-                        val db = guideB[nIdx] - cb
-                        val cDistSq = dr * dr + dg * dg + db * db
-                        val w = spatialW[nx - x + radius] * fastExpNeg(cDistSq * invTwoSigmaColorSq)
-                        sum += src[nIdx] * w
-                        wSum += w
+                val row = y * w
+                var sum = 0f
+                var win = 0
+                val initEnd = min(w - 1, radius)
+                for (x in 0..initEnd) {
+                    sum += src[row + x]
+                    win++
+                }
+                for (x in 0 until w) {
+                    temp[row + x] = sum / win
+                    val dropX = x - radius
+                    if (dropX >= 0) {
+                        sum -= src[row + dropX]
+                        win--
                     }
-                    temp[cIdx] = if (wSum > 1e-6f) sum / wSum else src[cIdx]
+                    val addX = x + radius + 1
+                    if (addX < w) {
+                        sum += src[row + addX]
+                        win++
+                    }
                 }
             }
         }
-
-        // Pass 2: Parallel vertical RGB-guided joint bilateral filter
-        ParallelExec.parallelRows(gh, minRowsForParallel = 64) { yStart, yEnd ->
-            for (y in yStart until yEnd) {
-                val y0 = max(0, y - radius)
-                val y1 = min(gh - 1, y + radius)
-                val rowOff = y * gw
-                for (x in 0 until gw) {
-                    val cIdx = rowOff + x
-                    val cr = guideR[cIdx]
-                    val cg = guideG[cIdx]
-                    val cb = guideB[cIdx]
-                    var sum = 0f
-                    var wSum = 0f
-
-                    for (ny in y0..y1) {
-                        val nIdx = ny * gw + x
-                        val dr = guideR[nIdx] - cr
-                        val dg = guideG[nIdx] - cg
-                        val db = guideB[nIdx] - cb
-                        val cDistSq = dr * dr + dg * dg + db * db
-                        val w = spatialW[ny - y + radius] * fastExpNeg(cDistSq * invTwoSigmaColorSq)
-                        sum += temp[nIdx] * w
-                        wSum += w
+        // Vertical pass: temp -> dst
+        ParallelExec.parallelRows(w, minRowsForParallel = 64) { xStart, xEnd ->
+            for (x in xStart until xEnd) {
+                var sum = 0f
+                var win = 0
+                val initEnd = min(h - 1, radius)
+                for (y in 0..initEnd) {
+                    sum += temp[y * w + x]
+                    win++
+                }
+                for (y in 0 until h) {
+                    dst[y * w + x] = sum / win
+                    val dropY = y - radius
+                    if (dropY >= 0) {
+                        sum -= temp[dropY * w + x]
+                        win--
                     }
-                    val v = (if (wSum > 1e-6f) sum / wSum else temp[cIdx]).coerceIn(0f, 1f)
-                    out[cIdx] = if (isMask) smoothstep(0.18f, 0.82f, v) else v
+                    val addY = y + radius + 1
+                    if (addY < h) {
+                        sum += temp[addY * w + x]
+                        win++
+                    }
                 }
             }
         }
+        return dst
+    }
 
-        return Triple(out, gw, gh)
+    /**
+     * Gentle hole-fill & stray-speckle removal before guided refinement:
+     * keeps hair/arm silhouettes open while patching tiny false-negative pinholes inside torso/face.
+     */
+    private fun cleanupMaskIslandsAndHoles(mask: FloatArray, w: Int, h: Int): FloatArray {
+        val count = w * h
+        if (w < 5 || h < 5 || mask.size < count) return mask
+        val out = mask.copyOf(count)
+        ParallelExec.parallelRows(h, minRowsForParallel = 64) { yStart, yEnd ->
+            val yFrom = max(1, yStart)
+            val yTo = min(h - 1, yEnd)
+            for (y in yFrom until yTo) {
+                val row = y * w
+                for (x in 1 until w - 1) {
+                    val idx = row + x
+                    val m = mask[idx]
+                    val nSum =
+                        mask[idx - w - 1] + mask[idx - w] + mask[idx - w + 1] +
+                        mask[idx - 1] + mask[idx + 1] +
+                        mask[idx + w - 1] + mask[idx + w] + mask[idx + w + 1]
+                    val nAvg = nSum * 0.125f
+                    if (m < 0.25f && nAvg > 0.78f) {
+                        out[idx] = nAvg // patch interior pinhole
+                    } else if (m > 0.75f && nAvg < 0.20f) {
+                        out[idx] = nAvg // remove isolated floating foreground speck
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /**
      * Removes thin isolated background-colored fringe speckles clinging to the outer
-     * rim of the subject mask (like sharp green leaf "teeth" on a maroon sleeve).
+     * rim of the subject mask without chewing into fine hair tips.
      */
     fun trimIsolatedMaskFringe(mask: FloatArray, width: Int, height: Int): FloatArray {
         val count = width * height
@@ -224,23 +431,33 @@ object EdgeRefiner {
                 for (x in 1 until width - 1) {
                     val idx = row + x
                     val m = mask[idx]
-                    if (m in 0.25f..0.90f) {
+                    if (m in 0.22f..0.82f) {
                         var bgNeighbors = 0
                         for (dy in -1..1) {
                             val nr = (y + dy) * width
                             for (dx in -1..1) {
                                 if (dx == 0 && dy == 0) continue
-                                if (mask[nr + x + dx] < 0.30f) bgNeighbors++
+                                if (mask[nr + x + dx] < 0.22f) bgNeighbors++
                             }
                         }
-                        if (bgNeighbors >= 5) {
-                            out[idx] = m * 0.25f
+                        if (bgNeighbors >= 6) {
+                            out[idx] = m * 0.30f
                         }
                     }
                 }
             }
         }
         return out
+    }
+
+    /**
+     * Hair-preserving alpha stretch: cleanly zeros pure background noise (<0.05)
+     * and locks solid interior (>0.94), leaving the entire 0.05..0.94 hair feather intact.
+     */
+    private fun softHairAlpha(v: Float): Float {
+        if (v <= 0.05f) return 0f
+        if (v >= 0.94f) return 1f
+        return ((v - 0.05f) / 0.89f).coerceIn(0f, 1f)
     }
 
     private fun resampleBilinear(
@@ -281,10 +498,5 @@ object EdgeRefiner {
             }
         }
         return out
-    }
-
-    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
-        val t = ((x - edge0) / (edge1 - edge0).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
-        return t * t * (3f - 2f * t)
     }
 }

@@ -19,8 +19,6 @@ import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,8 +26,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -68,6 +64,7 @@ data class PortraitCaptureMaps(
     val usedDepthModel: Boolean,
     val executionProvider: String,
     val inferenceTimeMs: Long,
+    val usedMattingModel: Boolean = false,
 )
 
 /**
@@ -114,6 +111,8 @@ class PortraitProcessor(context: Context) {
 
     @Volatile
     private var captureSegmenter: Segmenter? = null
+
+    private val modnetEngine = ModnetMattingEngine(appContext)
 
     private val _isActive = MutableStateFlow(false)
     val isActive: StateFlow<Boolean> = _isActive.asStateFlow()
@@ -174,6 +173,7 @@ class PortraitProcessor(context: Context) {
         runCatching {
             liveSegmenter?.close()
             captureSegmenter?.close()
+            modnetEngine.release()
             ortSession?.close()
             pooledModelBitmap?.recycle()
         }
@@ -192,6 +192,7 @@ class PortraitProcessor(context: Context) {
     private fun releaseLocked() {
         runCatching { liveSegmenter?.close() }
         runCatching { captureSegmenter?.close() }
+        runCatching { modnetEngine.release() }
         runCatching { ortSession?.close() }
         runCatching { pooledModelBitmap?.recycle() }
         liveSegmenter = null
@@ -236,101 +237,76 @@ class PortraitProcessor(context: Context) {
     }
 
     private fun initOnnxDepthSessionLocked() {
-        if (ortSession != null) return
-
-        val modelFile = ensureAssetModelCopied() ?: run {
+        val env = ortEnv ?: runCatching {
+            OrtEnvironment.getEnvironment()
+        }.getOrElse { err ->
+            Log.e(tag, "Failed to initialize OrtEnvironment: ${err.message}", err)
             _isDepthModelReady.value = false
-            _activeProvider.value = "ML Kit only (missing $MODEL_ASSET_NAME)"
-            Log.w(tag, "Asset $MODEL_ASSET_NAME not found; running ML Kit fallback depth until model is added.")
+            _activeProvider.value = "ML Kit only (ORT unavailable)"
             return
-        }
+        }.also { ortEnv = it }
 
-        val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
+        // Initialize bundled MODNet FP16 photographic portrait matting session
+        val modnetOk = runCatching { modnetEngine.initialize(env) }.getOrDefault(false)
 
-        // Attempt 1: Prioritize NNAPI for MediaTek Dimensity 7200 APU/NPU acceleration
-        val nnapiResult = runCatching {
-            val opts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                setInterOpNumThreads(1)
-                setIntraOpNumThreads(2)
-                addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
-            }
-            val session = env.createSession(modelFile.absolutePath, opts)
-            session to "NNAPI FP16 (APU/NPU)"
-        }
-
-        val (session, providerLabel) = nnapiResult.getOrElse { nnapiErr ->
-            Log.w(tag, "NNAPI unavailable (${nnapiErr.message}); falling back to XNNPACK 4T CPU.")
-            // Attempt 2: XNNPACK tuned for Dimensity 7200 (2×A715 + 2×A510 balanced workers)
-            runCatching {
-                val opts = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                    setInterOpNumThreads(1)
-                    setIntraOpNumThreads(4)
-                    runCatching { addXnnpack(emptyMap()) }
-                }
-                val cpuSession = env.createSession(modelFile.absolutePath, opts)
-                cpuSession to "XNNPACK (4 threads)"
-            }.getOrElse { cpuErr ->
-                Log.e(tag, "Failed to initialize ONNX DA3-SMALL session: ${cpuErr.message}", cpuErr)
+        if (ortSession == null) {
+            val modelFile = ModnetMattingEngine.ensureAssetModelCopied(appContext, MODEL_ASSET_NAME)
+            if (modelFile == null) {
                 _isDepthModelReady.value = false
-                _activeProvider.value = "ML Kit only (ONNX init failed)"
-                return
-            }
-        }
-
-        ortSession = session
-        inputName = session.inputNames.firstOrNull() ?: "pixel_values"
-        val inShape = (session.inputInfo[inputName]?.info as? ai.onnxruntime.TensorInfo)?.shape
-        inputRank = if (inShape != null && inShape.size == 4) 4 else 5
-        depthOutputName = session.outputNames.firstOrNull { it.contains("depth", ignoreCase = true) }
-            ?: session.outputNames.firstOrNull()
-            ?: "predicted_depth"
-        _isDepthModelReady.value = true
-        _activeProvider.value = providerLabel
-        Log.i(tag, "Initialized DA3-SMALL ($providerLabel), input='$inputName' (${inputRank}D), output='$depthOutputName'")
-    }
-
-    /**
-     * Copies `depth_anything_v3_small_fp16.onnx` from app assets to internal filesDir
-     * (only when absent or size differs) so ONNX Runtime can mmap it with minimal heap usage.
-     */
-    private fun ensureAssetModelCopied(): File? {
-        val assetSize = runCatching {
-            appContext.assets.openFd(MODEL_ASSET_NAME).use { it.length }
-        }.getOrNull() ?: run {
-            val exists = runCatching {
-                appContext.assets.open(MODEL_ASSET_NAME).use { true }
-            }.getOrDefault(false)
-            if (!exists) return null
-            -1L
-        }
-
-        val outFile = File(appContext.filesDir, "models/$MODEL_ASSET_NAME")
-        if (outFile.exists() && outFile.length() > 0L && (assetSize <= 0L || outFile.length() == assetSize)) {
-            return outFile
-        }
-
-        return runCatching {
-            outFile.parentFile?.mkdirs()
-            appContext.assets.open(MODEL_ASSET_NAME).use { input ->
-                FileOutputStream(outFile).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
+                Log.w(tag, "Asset $MODEL_ASSET_NAME not found; running fallback depth.")
+            } else {
+                // Attempt 1: Prioritize NNAPI FP16 for MediaTek Dimensity 7200 APU/NPU acceleration
+                val nnapiResult = runCatching {
+                    val opts = OrtSession.SessionOptions().apply {
+                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                        setInterOpNumThreads(1)
+                        setIntraOpNumThreads(2)
+                        addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
                     }
-                    output.flush()
+                    env.createSession(modelFile.absolutePath, opts) to "NNAPI FP16"
+                }
+
+                val da3Pair = nnapiResult.getOrElse { nnapiErr ->
+                    Log.w(tag, "DA3 NNAPI unavailable (${nnapiErr.message}); falling back to XNNPACK 4T CPU.")
+                    runCatching {
+                        val opts = OrtSession.SessionOptions().apply {
+                            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                            setInterOpNumThreads(1)
+                            setIntraOpNumThreads(4)
+                            runCatching { addXnnpack(emptyMap()) }
+                        }
+                        env.createSession(modelFile.absolutePath, opts) to "XNNPACK 4T"
+                    }.onFailure { cpuErr ->
+                        Log.e(tag, "Failed to initialize ONNX DA3-SMALL session: ${cpuErr.message}", cpuErr)
+                    }.getOrNull()
+                }
+
+                if (da3Pair != null) {
+                    val (session, da3Label) = da3Pair
+                    ortSession = session
+                    inputName = session.inputNames.firstOrNull() ?: "pixel_values"
+                    val inShape = (session.inputInfo[inputName]?.info as? ai.onnxruntime.TensorInfo)?.shape
+                    inputRank = if (inShape != null && inShape.size == 4) 4 else 5
+                    depthOutputName = session.outputNames.firstOrNull { it.contains("depth", ignoreCase = true) }
+                        ?: session.outputNames.firstOrNull()
+                        ?: "predicted_depth"
+                    _isDepthModelReady.value = true
+                    Log.i(tag, "Initialized DA3-SMALL ($da3Label), input='$inputName' (${inputRank}D), output='$depthOutputName'")
+                } else {
+                    _isDepthModelReady.value = false
                 }
             }
-            outFile
-        }.onFailure { err ->
-            Log.e(tag, "Failed copying $MODEL_ASSET_NAME from assets: ${err.message}", err)
-            runCatching { outFile.delete() }
-        }.getOrNull()
+        }
+
+        val da3Ready = ortSession != null
+        _activeProvider.value = when {
+            da3Ready && modnetOk -> "DA3 + MODNet (${modnetEngine.activeProvider})"
+            da3Ready -> "DA3 + ML Kit"
+            modnetOk -> "MODNet (${modnetEngine.activeProvider})"
+            else -> "ML Kit fallback"
+        }
     }
 
     /**
@@ -402,79 +378,98 @@ class PortraitProcessor(context: Context) {
             val session = ortSession
             val env = ortEnv
 
-            val (maskResult, depthResult) = coroutineScope {
-                val maskDeferred = async(Dispatchers.Default) {
-                    val input = InputImage.fromBitmap(sourceBitmap, rotationDegrees)
-                    val segMask = segClient.process(input).awaitResult()
-                    val copied = copyMaskToPool(segMask, isLive = false, timestampMs = System.currentTimeMillis())
-                    // Copy out to an immutable capture array so review screen caches cleanly
-                    Triple(copied.maskData.copyOf(copied.width * copied.height), copied.width, copied.height)
-                }
+            // Stage B sequential execution avoids NPU/CPU thread contention and cuts peak RAM on device
+            val modnetResult = if (env != null && modnetEngine.isReady) {
+                runCatching {
+                    modnetEngine.inferAlphaMatte(env, sourceBitmap, rotationDegrees)
+                }.onFailure { err ->
+                    Log.w(tag, "MODNet matting failed, falling back to ML Kit: ${err.message}")
+                }.getOrNull()
+            } else {
+                null
+            }
+            val usedMattingModel = modnetResult != null
 
-                val depthDeferred = async(Dispatchers.Default) {
-                    if (session != null && env != null) {
-                        runCatching {
-                            runDa3DepthInferenceLocked(env, session, sourceBitmap, rotationDegrees)
-                        }.onFailure { err ->
-                            Log.w(tag, "DA3-SMALL inference failed, using mask depth fallback: ${err.message}")
-                        }.getOrNull()
-                    } else {
-                        null
-                    }
-                }
+            val maskResult = modnetResult ?: run {
+                val input = InputImage.fromBitmap(sourceBitmap, rotationDegrees)
+                val segMask = segClient.process(input).awaitResult()
+                val copied = copyMaskToPool(segMask, isLive = false, timestampMs = System.currentTimeMillis())
+                Triple(copied.maskData.copyOf(copied.width * copied.height), copied.width, copied.height)
+            }
 
-                maskDeferred.await() to depthDeferred.await()
+            val depthResult = if (session != null && env != null) {
+                runCatching {
+                    runDa3DepthInferenceLocked(env, session, sourceBitmap, rotationDegrees)
+                }.onFailure { err ->
+                    Log.w(tag, "DA3-SMALL inference failed, using perspective fallback: ${err.message}")
+                }.getOrNull()
+            } else {
+                null
             }
 
             val (rawMaskData, rawMaskW, rawMaskH) = maskResult
-            val usedDepthModel: Boolean
-            val rawDepthData: FloatArray
-            val rawDepthW: Int
-            val rawDepthH: Int
+            val usedDepthModel = depthResult != null
 
-            if (depthResult != null) {
-                usedDepthModel = true
-                rawDepthData = depthResult.first
-                rawDepthW = depthResult.second
-                rawDepthH = depthResult.third
-            } else {
-                // Graceful fallback if .onnx model hasn't been added to assets yet
-                usedDepthModel = false
-                rawDepthData = rawMaskData.copyOf()
-                rawDepthW = rawMaskW
-                rawDepthH = rawMaskH
-            }
-
-            // Build ONE shared 512px RGB guide for both mask and depth passes (no duplicate 12 MP downscale/unpack)
-            val trimmed = EdgeRefiner.trimIsolatedMaskFringe(rawMaskData, rawMaskW, rawMaskH)
-            val sharedGuide = EdgeRefiner.buildGuide(sourceBitmap, maxGuideEdge = 512)
+            // Build ONE shared 768px RGB guide for Guided Filter snapping & depth alignment
+            val sharedGuide = EdgeRefiner.buildGuide(sourceBitmap, maxGuideEdge = 768)
             val refinedMask = if (sharedGuide != null) {
-                EdgeRefiner.refineWithGuide(
-                    map = trimmed,
-                    mapW = rawMaskW,
-                    mapH = rawMaskH,
-                    guide = sharedGuide,
-                    radius = 4,
-                    sigmaColor = 0.075f,
-                    sigmaSpace = 3.2f,
-                    isMask = true,
-                )
+                if (usedMattingModel) {
+                    // MODNet already predicts true strand-level hair alpha; apply only a light fine-radius
+                    // RGB Guided Filter snap + faint-floor cleanup so delicate hair wisps never blur away.
+                    val snapped = EdgeRefiner.refineWithGuide(
+                        map = rawMaskData,
+                        mapW = rawMaskW,
+                        mapH = rawMaskH,
+                        guide = sharedGuide,
+                        radius = 2,
+                        epsOverride = 0.00055f,
+                        isMask = false,
+                    )
+                    val arr = snapped.first
+                    for (i in arr.indices) {
+                        val v = arr[i]
+                        arr[i] = when {
+                            v <= 0.025f -> 0f
+                            v >= 0.985f -> 1f
+                            else -> ((v - 0.025f) / 0.96f).coerceIn(0f, 1f)
+                        }
+                    }
+                    snapped
+                } else {
+                    EdgeRefiner.refineMaskMultiScale(
+                        rawMask = rawMaskData,
+                        mapW = rawMaskW,
+                        mapH = rawMaskH,
+                        guide = sharedGuide,
+                    )
+                }
             } else {
-                Triple(trimmed, rawMaskW, rawMaskH)
+                if (usedMattingModel) {
+                    Triple(rawMaskData, rawMaskW, rawMaskH)
+                } else {
+                    val trimmed = EdgeRefiner.trimIsolatedMaskFringe(rawMaskData, rawMaskW, rawMaskH)
+                    Triple(trimmed, rawMaskW, rawMaskH)
+                }
             }
-            val refinedDepth = if (sharedGuide != null) {
-                EdgeRefiner.refineWithGuide(
-                    map = rawDepthData,
-                    mapW = rawDepthW,
-                    mapH = rawDepthH,
-                    guide = sharedGuide,
-                    radius = 4,
-                    sigmaColor = 0.090f,
-                    sigmaSpace = 3.4f,
-                    isMask = false,
-                )
+
+            val refinedDepth = if (depthResult != null) {
+                val (rawDepthData, rawDepthW, rawDepthH) = depthResult
+                if (sharedGuide != null) {
+                    EdgeRefiner.refineWithGuide(
+                        map = rawDepthData,
+                        mapW = rawDepthW,
+                        mapH = rawDepthH,
+                        guide = sharedGuide,
+                        radius = 6,
+                        sigmaColor = 0.075f,
+                        isMask = false,
+                    )
+                } else {
+                    Triple(rawDepthData, rawDepthW, rawDepthH)
+                }
             } else {
-                Triple(rawDepthData, rawDepthW, rawDepthH)
+                val synthDepth = buildPerspectiveFallbackDepth(refinedMask.first, refinedMask.second, refinedMask.third)
+                Triple(synthDepth, refinedMask.second, refinedMask.third)
             }
 
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
@@ -489,8 +484,36 @@ class PortraitProcessor(context: Context) {
                 usedDepthModel = usedDepthModel,
                 executionProvider = _activeProvider.value,
                 inferenceTimeMs = elapsedMs,
+                usedMattingModel = usedMattingModel,
             )
         }
+    }
+
+    /**
+     * Synthesizes a smooth, physically plausible depth map when DA3-SMALL is unavailable:
+     * foreground subject stays anchored near `0.94..0.98`, ground near the bottom sits at
+     * `~0.38` (gentler falloff), and distant sky/treetops at the top drop to `0.0` (full orbs).
+     */
+    internal fun buildPerspectiveFallbackDepth(
+        refinedMask: FloatArray,
+        w: Int,
+        h: Int,
+    ): FloatArray {
+        val count = w * h
+        val out = FloatArray(count)
+        if (w <= 0 || h <= 0 || refinedMask.size < count) return out
+        val invH = 1f / (h - 1).coerceAtLeast(1).toFloat()
+        for (y in 0 until h) {
+            val v = y * invH
+            // Top sky/canopy = 0.0, mid foliage ~0.12, lower ground ~0.36
+            val bgDepth = (v * v * 0.36f).coerceIn(0f, 0.38f)
+            val row = y * w
+            for (x in 0 until w) {
+                val m = refinedMask[row + x].coerceIn(0f, 1f)
+                out[row + x] = bgDepth + (0.95f - bgDepth) * m
+            }
+        }
+        return out
     }
 
     /**
@@ -610,28 +633,34 @@ class PortraitProcessor(context: Context) {
         }
     }
 
-    private fun normalizeDepthRobust(raw: FloatArray, count: Int, invertDepth: Boolean): FloatArray {
-        var minV = Float.POSITIVE_INFINITY
-        var maxV = Float.NEGATIVE_INFINITY
-        for (i in 0 until count) {
-            val v = raw[i]
-            if (v.isFinite()) {
-                if (v < minV) minV = v
-                if (v > maxV) maxV = v
-            }
-        }
+    internal fun normalizeDepthRobust(raw: FloatArray, count: Int, invertDepth: Boolean): FloatArray {
         val out = FloatArray(count)
-        if (!minV.isFinite() || !maxV.isFinite() || (maxV - minV) < 1e-5f) {
-            return out
-        }
-        val invSpan = 1f / (maxV - minV)
-        for (i in 0 until count) {
+        if (count <= 0) return out
+        val step = max(1, count / 4096)
+        val samples = FloatArray((count + step - 1) / step)
+        var n = 0
+        var i = 0
+        while (i < count) {
             val v = raw[i]
             if (v.isFinite()) {
-                val t = ((v - minV) * invSpan).coerceIn(0f, 1f)
-                out[i] = if (invertDepth) 1f - t else t
+                samples[n++] = v
+            }
+            i += step
+        }
+        if (n < 4) return out
+        samples.sort(0, n)
+        // 2%..98% robust percentile stretch keeps stray sky/specular outliers from crushing depth contrast
+        val lo = samples[(n * 0.02f).toInt().coerceIn(0, n - 1)]
+        val hi = samples[(n * 0.98f).toInt().coerceIn(0, n - 1)]
+        if ((hi - lo) < 1e-5f) return out
+        val invSpan = 1f / (hi - lo)
+        for (j in 0 until count) {
+            val v = raw[j]
+            if (v.isFinite()) {
+                val t = ((v - lo) * invSpan).coerceIn(0f, 1f)
+                out[j] = if (invertDepth) 1f - t else t
             } else {
-                out[i] = 0f
+                out[j] = 0f
             }
         }
         return out

@@ -231,8 +231,11 @@ object ColorScience {
     }
 
     /**
-     * Highlight-safe WB application: smoothly rolls saturated sensor pixels toward neutral white
-     * so clipped skies/lamps never turn bright pink or magenta after multiplying R & B gains.
+     * 2-channel luminance-anchored highlight reconstruction:
+     *  - When only 1 sensor channel nears clipping (e.g. bright sunset red or sky blue),
+     *    applies only a gentle rolloff so natural pastel gradients never turn flat grey.
+     *  - When 2+ channels clip (clouds, lamps, specular white), glides smoothly toward neutral
+     *    luminance so highlights never turn pink or magenta.
      */
     fun applyHighlightSafeWb(
         rRaw: Float,
@@ -245,24 +248,49 @@ object ColorScience {
         val g = gRaw * wbGains[1]
         val b = bRaw * wbGains[2]
         if (rawMax >= 0.88f) {
-            // Smoothly pull clipped regions toward their maximum balanced neutral luminance
-            val t = ((rawMax - 0.88f) / 0.12f).coerceIn(0f, 1f)
-            val blend = t * t * (3f - 2f * t)
-            val peak = max(g, min(r, b))
+            val rawMin = min(rRaw, min(gRaw, bRaw))
+            val rawMid = rRaw + gRaw + bRaw - rawMax - rawMin
+            val tMax = ((rawMax - 0.88f) / 0.12f).coerceIn(0f, 1f)
+            val sMax = tMax * tMax * (3f - 2f * tMax)
+            val tMid = ((rawMid - 0.80f) / 0.20f).coerceIn(0f, 1f)
+            val sMid = tMid * tMid * (3f - 2f * tMid)
+            val blend = sMax * (0.20f + 0.80f * sMid)
+            val lumaW = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            val target = max(g, max(min(r, b), lumaW))
             return Triple(
-                r + (peak - r) * blend,
-                g + (peak - g) * blend,
-                b + (peak - b) * blend,
+                r + (target - r) * blend,
+                g + (target - g) * blend,
+                b + (target - b) * blend,
+            )
+        }
+        return Triple(r, g, b)
+    }
+
+    /**
+     * Exact luminance-preserving, constant-hue radial gamut compression for linear Rec.709.
+     * Eliminates negative out-of-gamut primary clipping (which twists deep skies, reds, and
+     * magentas) by smoothly pulling saturated rays toward neutral luminance `y`.
+     */
+    fun compressLinearGamut(r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
+        val y = max(0f, 0.2126f * r + 0.7152f * g + 0.0722f * b)
+        val minC = min(r, min(g, b))
+        if (minC < 0f) {
+            if (y <= 1e-5f) return Triple(0f, 0f, 0f)
+            val scale = (y / (y - minC)).coerceIn(0f, 1f)
+            return Triple(
+                max(0f, y + (r - y) * scale),
+                max(0f, y + (g - y) * scale),
+                max(0f, y + (b - y) * scale),
             )
         }
         return Triple(r, g, b)
     }
 
     fun applyMatrix3x3(m: FloatArray, r: Float, g: Float, b: Float): Triple<Float, Float, Float> {
-        val ro = max(0f, m[0] * r + m[1] * g + m[2] * b)
-        val go = max(0f, m[3] * r + m[4] * g + m[5] * b)
-        val bo = max(0f, m[6] * r + m[7] * g + m[8] * b)
-        return Triple(ro, go, bo)
+        val ro = m[0] * r + m[1] * g + m[2] * b
+        val go = m[3] * r + m[4] * g + m[5] * b
+        val bo = m[6] * r + m[7] * g + m[8] * b
+        return compressLinearGamut(ro, go, bo)
     }
 
     private fun agxCurve(x: Float): Float {

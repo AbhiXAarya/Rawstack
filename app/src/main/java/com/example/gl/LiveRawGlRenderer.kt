@@ -648,7 +648,7 @@ vec3 demosaicLinear(ivec2 p) {
     if (ch == 1) return vec3(hAvg, c, vAvg);
     if (ch == 2) return vec3(vAvg, c, hAvg);
 
-    // At R/B site: use 2nd-order Laplacian gradient to interpolate Green along edges
+    // At R/B site: smooth inverse-variance Hamilton-Adams directional green interpolation
     float l2 = fetchLin(p + ivec2(-2, 0));
     float r2 = fetchLin(p + ivec2( 2, 0));
     float u2 = fetchLin(p + ivec2( 0, -2));
@@ -657,8 +657,9 @@ vec3 demosaicLinear(ivec2 p) {
     float gradV = abs(u1 - d1) + abs(2.0 * c - u2 - d2);
     float gH = hAvg + 0.25 * (2.0 * c - l2 - r2);
     float gV = vAvg + 0.25 * (2.0 * c - u2 - d2);
-    float gEdge = (gradH + 1e-4 < gradV) ? gH : (gradV + 1e-4 < gradH) ? gV : 0.5 * (gH + gV);
-    gEdge = clamp(gEdge, 0.0, 1.0);
+    float wH = 1.0 / (gradH * gradH + 1e-5);
+    float wV = 1.0 / (gradV * gradV + 1e-5);
+    float gEdge = clamp((gH * wH + gV * wV) / (wH + wV), 0.0, 1.0);
 
     if (ch == 0) return vec3(c, gEdge, dAvg);
     return vec3(dAvg, gEdge, c);
@@ -668,19 +669,34 @@ vec3 highlightSafeWbRec709(vec3 rawRgb) {
     float rawMax = max(rawRgb.r, max(rawRgb.g, rawRgb.b));
     vec3 wb = rawRgb * uWbGains;
     if (rawMax >= 0.88) {
-        float t = clamp((rawMax - 0.88) / 0.12, 0.0, 1.0);
-        float blend = t * t * (3.0 - 2.0 * t);
-        float peak = max(wb.g, min(wb.r, wb.b));
-        wb = mix(wb, vec3(peak), blend);
+        float rawMin = min(rawRgb.r, min(rawRgb.g, rawRgb.b));
+        float rawMid = rawRgb.r + rawRgb.g + rawRgb.b - rawMax - rawMin;
+        float tMax = clamp((rawMax - 0.88) / 0.12, 0.0, 1.0);
+        float sMax = tMax * tMax * (3.0 - 2.0 * tMax);
+        float tMid = clamp((rawMid - 0.80) / 0.20, 0.0, 1.0);
+        float sMid = tMid * tMid * (3.0 - 2.0 * tMid);
+        float blend = sMax * (0.20 + 0.80 * sMid);
+        float lumaW = dot(wb, vec3(0.2126, 0.7152, 0.0722));
+        float target = max(wb.g, max(min(wb.r, wb.b), lumaW));
+        wb = mix(wb, vec3(target), blend);
     }
-    return max(uCamTo709 * wb, vec3(0.0));
+    vec3 lin = uCamTo709 * wb;
+    float yVal = max(0.0, dot(lin, vec3(0.2126, 0.7152, 0.0722)));
+    float minC = min(lin.r, min(lin.g, lin.b));
+    if (minC < 0.0) {
+        if (yVal <= 1e-5) return vec3(0.0);
+        float sc = clamp(yVal / (yVal - minC), 0.0, 1.0);
+        lin = mix(vec3(yVal), lin, sc);
+    }
+    return max(lin, vec3(0.0));
 }
 
 vec3 linearToRec709(vec3 c) {
+    // Display-matched sRGB transfer curve so live preview matches Studio, Thumbnails & JPEG export 1:1
     vec3 cl = clamp(c, 0.0, 1.0);
-    vec3 lo = cl * 4.5;
-    vec3 hi = 1.099 * pow(cl, vec3(0.45)) - 0.099;
-    return mix(lo, hi, step(vec3(0.018), cl));
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(max(cl, vec3(1e-4)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), cl));
 }
 
 vec3 acesFilmic(vec3 color) {

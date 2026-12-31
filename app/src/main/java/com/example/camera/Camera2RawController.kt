@@ -924,11 +924,10 @@ class Camera2RawController(private val context: Context) {
             reader.setOnImageAvailableListener({ r ->
                 val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
-                    if (isCapturing || !liveRawPreviewEnabled) return@setOnImageAvailableListener
+                    if (isCapturing || !liveRawPreviewEnabled || com.example.gl.GpuRawExportEngine.isRendering) return@setOnImageAvailableListener
                     val cb = liveRawCallback ?: return@setOnImageAvailableListener
                     val now = System.currentTimeMillis()
-                    val minIntervalMs = if (com.example.gl.GpuRawExportEngine.isRendering) 220L else 45L
-                    if (now - lastLiveRawPushMs < minIntervalMs) return@setOnImageAvailableListener
+                    if (now - lastLiveRawPushMs < 45L) return@setOnImageAvailableListener
                     lastLiveRawPushMs = now
 
                     val planes = img.planes

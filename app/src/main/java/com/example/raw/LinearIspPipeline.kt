@@ -31,12 +31,12 @@ object LinearIspPipeline {
     private const val BAND_HEIGHT = 256
     private const val HALO = 12
 
-    // Precomputed LUTs (exact match to LiveRawGlRenderer / HdrGlRenderer / JpegExporter)
+    // Precomputed display-matched sRGB OETF LUT (exact match to GPU export, LiveRawGlRenderer & Studio)
     private const val OETF_SIZE = 4096
     private const val OETF_MAX_IDX = OETF_SIZE - 1
     private val REC709_OETF_LUT: FloatArray = FloatArray(OETF_SIZE) { i ->
         val l = i.toFloat() / OETF_MAX_IDX
-        if (l < 0.018f) 4.5f * l else (1.099f * l.pow(0.45f) - 0.099f).coerceIn(0f, 1f)
+        if (l <= 0.0031308f) 12.92f * l else (1.055f * l.pow(1f / 2.4f) - 0.055f).coerceIn(0f, 1f)
     }
 
     private const val AGX_MIN_EV = -12.47393f

@@ -564,13 +564,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _studioState.update {
                         it.copy(
                             processingProgress = 0.62f,
-                            processingLabel = "DA3-SMALL + RGB edge refinement…",
+                            processingLabel = "DA3-SMALL + MODNet matting…",
                         )
                     }
                 }
 
                 val maps = portraitProcessor.processCapture(captureBitmap, rotationDegrees = 0)
-                val modeNote = if (maps.usedDepthModel) "DA3-SMALL + ML Kit" else "ML Kit fallback"
+                val modeNote = when {
+                    maps.usedDepthModel && maps.usedMattingModel -> "DA3-SMALL + MODNet"
+                    maps.usedDepthModel -> "DA3-SMALL + ML Kit"
+                    maps.usedMattingModel -> "MODNet + perspective"
+                    else -> "ML Kit fallback"
+                }
                 val timePart = if (rawPrepMs > 0L) "raw ${rawPrepMs}ms · ai ${maps.inferenceTimeMs}ms" else "${maps.inferenceTimeMs}ms"
                 val notice = "$sourceLabel · $modeNote ($timePart)"
                 android.util.Log.i("RawStackPerf", "Portrait: $notice")
@@ -921,15 +926,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             currentSettings.manualIso
         }
-        val nrPlan = com.example.raw.SmartPhotoNrPolicy.forIso(activeIso)
+        val userChromaOn = currentSettings.chromaDenoiseEnabled && currentSettings.chromaDenoiseStrength > 0.01f
+        val userLumaOn = currentSettings.luminanceDenoiseEnabled && currentSettings.luminanceDenoiseStrength > 0.01f
+        val rawNrPlan = com.example.raw.SmartPhotoNrPolicy.forIso(activeIso)
+        val nrPlan = rawNrPlan.copy(
+            luminanceStrength = if (userLumaOn) currentSettings.luminanceDenoiseStrength else 0f,
+            chromaStrength = if (userChromaOn) currentSettings.chromaDenoiseStrength else 0f,
+        )
         val effectiveSettings = currentSettings.copy(
             frameCount = nrPlan.frameCount,
             evBracketStep = 0f,
             temporalDenoiseEnabled = nrPlan.usesTemporalMerge,
             temporalDenoiseStrength = if (nrPlan.usesTemporalMerge) 1.0f else 0f,
-            chromaDenoiseEnabled = true,
+            chromaDenoiseEnabled = userChromaOn,
             chromaDenoiseStrength = nrPlan.chromaStrength,
-            luminanceDenoiseEnabled = nrPlan.luminanceStrength > 0f,
+            luminanceDenoiseEnabled = userLumaOn,
             luminanceDenoiseStrength = nrPlan.luminanceStrength,
         )
         _studioState.update {
@@ -1098,11 +1109,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val stackMs = (System.nanoTime() - tStack0) / 1_000_000L
 
-                    val thumb = runCatching {
-                        RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
-                    }.getOrNull()
-                    if (thumb != null) _lastThumbnail.value = thumb
-
                     val fmt = currentSettings.photoExportFormat
                     val mode = currentSettings.defaultExportMode
                     val parts = mutableListOf<String>()
@@ -1132,6 +1138,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var dngMs = 0L
 
                     val (jpgOutcome, dngOutcome) = coroutineScope {
+                        val thumbJob = async(Dispatchers.Default) {
+                            runCatching {
+                                RawThumbnailGenerator.renderSquareThumbnail(stacked, currentSettings.toneMapper)
+                            }.getOrNull()?.let { _lastThumbnail.value = it }
+                        }
                         val jpgJob = if (doJpg) {
                             async(Dispatchers.Default) {
                                 JpegExporter.exportToMediaStore(
@@ -1139,7 +1150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     stacked = stacked,
                                     settings = activeSettings,
                                     activeLut = activeLutSnapshot,
-                                    quality = 97,
+                                    quality = 93,
                                     onStageTiming = { rMs, eMs, wMs ->
                                         jpgRenderMs = rMs
                                         jpgEncodeMs = eMs
@@ -1172,14 +1183,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         } else null
 
-                        jpgJob?.await() to dngJob?.await()
+                        val res = jpgJob?.await() to dngJob?.await()
+                        thumbJob.await()
+                        res
                     }
 
                     jpgOutcome?.fold(
                         onSuccess = { j ->
                             val mb = "%.2f MB".format(j.fileSizeBytes / (1024f * 1024f))
                             parts += "JPEG $mb"
-                            timingParts += "render[${JpegExporter.lastRenderBackend}] ${jpgRenderMs}ms"
+                            val detail = JpegExporter.lastRenderDetail.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""
+                            timingParts += "render[${JpegExporter.lastRenderBackend}] ${jpgRenderMs}ms$detail"
                             timingParts += "jpg ${jpgEncodeMs + jpgWriteMs}ms"
                         },
                         onFailure = { err -> parts += "JPEG err: ${err.message}" },
@@ -1466,7 +1480,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 stacked = stacked,
                                 settings = currentSettings,
                                 activeLut = activeLutSnapshot,
-                                quality = 97,
+                                quality = 93,
                                 onNightProgress = { idx, total ->
                                     _studioState.update {
                                         it.copy(processingLabel = "Night AI · tile $idx/$total…")

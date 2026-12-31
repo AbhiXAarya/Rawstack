@@ -53,13 +53,40 @@ class PortraitModeTest {
 
     @Test
     fun bokehSampleCountsAndDefaultSettingsAreValid() {
-        assertEquals(20, BokehRenderer.LIVE_SAMPLE_COUNT)
-        assertEquals(96, BokehRenderer.CAPTURE_SAMPLE_COUNT)
+        assertEquals(36, BokehRenderer.LIVE_SAMPLE_COUNT)
+        assertEquals(128, BokehRenderer.CAPTURE_SAMPLE_COUNT)
         val defaults = SensorSettings()
         assertEquals(2.8f, defaults.portraitApertureFStop, 1e-5f)
         assertEquals(BokehStyle.CIRCLE, defaults.portraitBokehStyle)
         val params = BokehRenderParams()
         assertEquals(BokehStyle.CIRCLE, params.bokehStyle)
-        assertEquals(20, params.sampleCount)
+        assertEquals(36, params.sampleCount)
+    }
+
+    @Test
+    fun modnetSizingAndBundledModelsAreValid() {
+        assertEquals("modnet_portrait_matting_fp16.onnx", com.example.portrait.ModnetMattingEngine.MODEL_ASSET_NAME)
+        val (w43, h43) = com.example.portrait.ModnetMattingEngine.computeModnetSize(3000, 4000)
+        assertEquals(480, w43)
+        assertEquals(640, h43)
+        assertEquals(0, w43 % 32)
+        assertEquals(0, h43 % 32)
+
+        val (w169, h169) = com.example.portrait.ModnetMattingEngine.computeModnetSize(4000, 2250)
+        assertEquals(640, w169)
+        assertEquals(352, h169)
+        assertEquals(0, w169 % 32)
+        assertEquals(0, h169 % 32)
+
+        val (wSq, hSq) = com.example.portrait.ModnetMattingEngine.computeModnetSize(2048, 2048)
+        assertEquals(640, wSq)
+        assertEquals(640, hSq)
+
+        // Verify both self-contained ONNX assets are bundled in src/main/assets
+        val da3File = java.io.File("src/main/assets/${PortraitProcessor.MODEL_ASSET_NAME}")
+        val modnetFile = java.io.File("src/main/assets/${com.example.portrait.ModnetMattingEngine.MODEL_ASSET_NAME}")
+        assertTrue("DA3-SMALL FP16 ONNX must be bundled (${da3File.absolutePath})", da3File.exists() && da3File.length() > 10_000_000L)
+        assertTrue("MODNet FP16 ONNX must be bundled (${modnetFile.absolutePath})", modnetFile.exists() && modnetFile.length() > 5_000_000L)
     }
 }
+

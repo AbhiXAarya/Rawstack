@@ -166,13 +166,18 @@ fun PortraitReviewScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val engineLabel = if (captureMaps.usedDepthModel) {
-                    "DA3-SMALL · ${captureMaps.inferenceTimeMs} ms"
-                } else {
-                    "ML Kit mask · ${captureMaps.inferenceTimeMs} ms"
+                val engineLabel = when {
+                    captureMaps.usedDepthModel && captureMaps.usedMattingModel ->
+                        "DA3 + MODNet · ${captureMaps.inferenceTimeMs} ms"
+                    captureMaps.usedDepthModel ->
+                        "DA3-SMALL · ${captureMaps.inferenceTimeMs} ms"
+                    captureMaps.usedMattingModel ->
+                        "MODNet · ${captureMaps.inferenceTimeMs} ms"
+                    else ->
+                        "ML Kit mask · ${captureMaps.inferenceTimeMs} ms"
                 }
                 Text(
-                    text = "$engineLabel · 64-tap GPU",
+                    text = "$engineLabel · 128-tap HDR",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                     color = Color(0xFF9E9EA6),
                     maxLines = 1,

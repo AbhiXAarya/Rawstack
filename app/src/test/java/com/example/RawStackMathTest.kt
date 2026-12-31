@@ -614,4 +614,98 @@ class RawStackMathTest {
         val (hr, _, hb) = com.example.color.ColorScience.vibrantToneMapRgb(4.0f, 1.0f, 0.5f)
         assertTrue("Overexposed chroma should roll softly toward white (mid=${mr - mb}, hdr=${hr - hb})", (hr - hb) < (mr - mb))
     }
+
+    @Test
+    fun compressLinearGamut_preservesLuminanceWithoutNegativeClipping() {
+        val (r, g, b) = com.example.color.ColorScience.compressLinearGamut(-0.2f, 0.1f, 0.9f)
+        assertTrue("All channels must be >= 0 (got $r, $g, $b)", r >= 0f && g >= 0f && b >= 0f)
+        val lumaIn = 0.2126f * -0.2f + 0.7152f * 0.1f + 0.0722f * 0.9f
+        val lumaOut = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        assertEquals(lumaIn, lumaOut, 0.001f)
+    }
+
+    @Test
+    fun highlightSafeWb_preservesWarmSunsetWhileNeutralizingClippedWhite() {
+        val wb = floatArrayOf(1.82f, 1.0f, 1.64f)
+        val (sr, sg, sb) = com.example.color.ColorScience.applyHighlightSafeWb(0.96f, 0.55f, 0.20f, wb)
+        // Single-channel near-clip warm sunset should remain distinctly warm (not pulled to grey)
+        assertTrue("Sunset red should remain warm above green and blue ($sr, $sg, $sb)", sr > sg + 0.5f && sg > sb)
+    }
+
+    @Test
+    fun edgeRefiner_rgbGuidedFilter_snapsBlurryMaskToCrispRgbEdge() {
+        val w = 32
+        val h = 32
+        val count = w * h
+        val r = FloatArray(count)
+        val g = FloatArray(count)
+        val b = FloatArray(count)
+        val blurryMask = FloatArray(count)
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                if (x < 16) {
+                    // Bright sunlit leaf/sky background
+                    r[i] = 0.85f; g[i] = 0.92f; b[i] = 0.78f
+                } else {
+                    // Darker foreground jacket
+                    r[i] = 0.16f; g[i] = 0.18f; b[i] = 0.24f
+                }
+                // Blurry low-res ML Kit ramp across x = 11..21
+                blurryMask[i] = ((x - 11f) / 10f).coerceIn(0f, 1f)
+            }
+        }
+
+        val guide = com.example.portrait.EdgeRefiner.buildGuideFromRgb(w, h, r, g, b)
+        val refined = com.example.portrait.EdgeRefiner.guidedFilterRgb(guide, blurryMask, radius = 5, eps = 0.002f)
+
+        val beforeStep = blurryMask[16 * w + 16] - blurryMask[16 * w + 15]
+        val afterStep = refined[16 * w + 16] - refined[16 * w + 15]
+        assertTrue("Guided filter should snap blurry mask tightly to RGB edge (before=$beforeStep, after=$afterStep)", afterStep > beforeStep * 3f && afterStep > 0.45f)
+        assertTrue("Background side should stay low (got ${refined[16 * w + 10]})", refined[16 * w + 10] < 0.12f)
+        assertTrue("Subject side should stay high (got ${refined[16 * w + 22]})", refined[16 * w + 22] > 0.88f)
+    }
+
+    @Test
+    fun edgeRefiner_multiScaleMatting_preservesFineHairStrands() {
+        val w = 48
+        val h = 48
+        val count = w * h
+        val r = FloatArray(count)
+        val g = FloatArray(count)
+        val b = FloatArray(count)
+        val rawMask = FloatArray(count)
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val isSubject = x >= 24
+                val isHairWisp = x == 20 && y in 12..36
+                if (isSubject || isHairWisp) {
+                    r[i] = 0.12f; g[i] = 0.10f; b[i] = 0.09f
+                } else {
+                    r[i] = 0.88f; g[i] = 0.92f; b[i] = 0.80f
+                }
+                rawMask[i] = when {
+                    x >= 24 -> 1.0f
+                    x in 18..23 -> 0.55f // Soft low-res halo overlapping hair wisp & bright sky
+                    else -> 0.0f
+                }
+            }
+        }
+
+        val guide = com.example.portrait.EdgeRefiner.buildGuideFromRgb(w, h, r, g, b)
+        val (refined, outW, outH) = com.example.portrait.EdgeRefiner.refineMaskMultiScale(rawMask, w, h, guide)
+        assertEquals(w, outW)
+        assertEquals(h, outH)
+
+        val hairAlpha = refined[24 * w + 20]
+        val adjacentSkyAlpha = refined[24 * w + 19]
+        val farSkyAlpha = refined[24 * w + 8]
+        assertTrue("Fine hair wisp must stay well above background sky (hair=$hairAlpha, sky=$adjacentSkyAlpha)", hairAlpha > adjacentSkyAlpha + 0.25f)
+        assertTrue("Sky right next to hair should drop sharply from 0.55 halo (got $adjacentSkyAlpha)", adjacentSkyAlpha < 0.30f)
+        assertTrue("Far sky must be zero (got $farSkyAlpha)", farSkyAlpha < 0.02f)
+    }
 }
+

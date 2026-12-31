@@ -46,12 +46,12 @@ object JpegExporter {
     const val TARGET_MIN_BYTES = 3 * 1024 * 1024
     const val TARGET_MAX_BYTES = 6 * 1024 * 1024
 
-    // Precomputed 4096-entry Rec.709 OETF LUT over [0..1]
+    // Precomputed 4096-entry display-matched sRGB OETF LUT over [0..1] (matches GPU export, Studio & Thumbnails)
     private const val OETF_SIZE = 4096
     private const val OETF_MAX_IDX = OETF_SIZE - 1
     private val REC709_OETF_LUT: FloatArray = FloatArray(OETF_SIZE) { i ->
         val c = i.toFloat() / OETF_MAX_IDX.toFloat()
-        if (c < 0.018f) 4.5f * c else 1.099f * c.pow(0.45f) - 0.099f
+        if (c <= 0.0031308f) 12.92f * c else (1.055f * c.pow(1f / 2.4f) - 0.055f).coerceIn(0f, 1f)
     }
 
     // Fast AgX LUTs for exact 1:1 parity with LiveRawGlRenderer GPU shader (zero ln/pow per pixel)
@@ -254,7 +254,7 @@ object JpegExporter {
         val writeMs = (t3 - t2) / 1_000_000L
         android.util.Log.i(
             "JpegExport",
-            "saved ${w}x${h} backend=$usedBackend render=${renderMs}ms encode+stream=${encodeMs}ms finalize=${writeMs}ms size=${writtenBytes}B reused=${reuseSlot != null}",
+            "saved ${w}x${h} backend=$usedBackend ($lastRenderDetail) render=${renderMs}ms encode+stream=${encodeMs}ms finalize=${writeMs}ms size=${writtenBytes}B reused=${reuseSlot != null}",
         )
         onStageTiming?.invoke(renderMs, encodeMs, writeMs)
 
@@ -270,6 +270,10 @@ object JpegExporter {
 
     @Volatile
     var lastRenderBackend: String = "CPU"
+        private set
+
+    @Volatile
+    var lastRenderDetail: String = ""
         private set
 
     /**
@@ -338,11 +342,14 @@ object JpegExporter {
         }
         val gpuBmp = com.example.gl.GpuRawExportEngine.renderFullRes(stacked, settings, activeLut, reuseBitmap = reuseBitmap)
         return if (gpuBmp != null) {
-            lastRenderBackend = if (com.example.gl.GpuRawExportEngine.lastRenderRetried) "GPU-R" else "GPU"
+            val basePath = com.example.gl.GpuRawExportEngine.lastRenderPath
+            lastRenderBackend = if (com.example.gl.GpuRawExportEngine.lastRenderRetried) "$basePath-R" else basePath
+            lastRenderDetail = com.example.gl.GpuRawExportEngine.lastTimingSummary
             lastRenderAppliedSpektra = com.example.gl.GpuRawExportEngine.lastAppliedSpektra
             gpuBmp to true
         } else {
             lastRenderBackend = "CPU"
+            lastRenderDetail = "fallback"
             LinearIspPipeline.renderFullRes(stacked, settings, activeLut) to false
         }
     }

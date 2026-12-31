@@ -86,8 +86,9 @@ void main() {
         float dv = abs(gU - gD) + abs(2.0 * c - cU2 - cD2);
         float gH = 0.5 * (gL + gR) + 0.25 * (2.0 * c - cL2 - cR2);
         float gV = 0.5 * (gU + gD) + 0.25 * (2.0 * c - cU2 - cD2);
-        gEst = (dh < dv * 0.85) ? gH : ((dv < dh * 0.85) ? gV : 0.5 * (gH + gV));
-        gEst = clamp(gEst, 0.0, 1.0);
+        float wH = 1.0 / (dh * dh + 1e-5);
+        float wV = 1.0 / (dv * dv + 1e-5);
+        gEst = clamp((gH * wH + gV * wV) / (wH + wV), 0.0, 1.0);
     }
     fragColor = vec4(c, gEst, 0.0, 1.0);
 }
@@ -122,7 +123,11 @@ void main() {
         vec2 b = rgAt(p + ivec2( 1,-1));
         vec2 c = rgAt(p + ivec2(-1, 1));
         vec2 d = rgAt(p + ivec2( 1, 1));
-        float bg = 0.25 * ((a.r - a.g) + (b.r - b.g) + (c.r - c.g) + (d.r - d.g));
+        float wa = max(0.05, 1.0 - abs(a.g - g0) * 8.0);
+        float wb = max(0.05, 1.0 - abs(b.g - g0) * 8.0);
+        float wc = max(0.05, 1.0 - abs(c.g - g0) * 8.0);
+        float wd = max(0.05, 1.0 - abs(d.g - g0) * 8.0);
+        float bg = ((a.r - a.g) * wa + (b.r - b.g) * wb + (c.r - c.g) * wc + (d.r - d.g) * wd) / (wa + wb + wc + wd);
         bRaw = max(0.0, g0 + bg);
     } else if (ch == 3) {
         bRaw = center.r;
@@ -130,34 +135,64 @@ void main() {
         vec2 b = rgAt(p + ivec2( 1,-1));
         vec2 c = rgAt(p + ivec2(-1, 1));
         vec2 d = rgAt(p + ivec2( 1, 1));
-        float rg = 0.25 * ((a.r - a.g) + (b.r - b.g) + (c.r - c.g) + (d.r - d.g));
+        float wa = max(0.05, 1.0 - abs(a.g - g0) * 8.0);
+        float wb = max(0.05, 1.0 - abs(b.g - g0) * 8.0);
+        float wc = max(0.05, 1.0 - abs(c.g - g0) * 8.0);
+        float wd = max(0.05, 1.0 - abs(d.g - g0) * 8.0);
+        float rg = ((a.r - a.g) * wa + (b.r - b.g) * wb + (c.r - c.g) * wc + (d.r - d.g) * wd) / (wa + wb + wc + wd);
         rRaw = max(0.0, g0 + rg);
     } else if (ch == 1) {
         vec2 l = rgAt(p + ivec2(-1, 0));
         vec2 r = rgAt(p + ivec2( 1, 0));
         vec2 u = rgAt(p + ivec2( 0,-1));
         vec2 d = rgAt(p + ivec2( 0, 1));
-        rRaw = max(0.0, g0 + 0.5 * ((l.r - l.g) + (r.r - r.g)));
-        bRaw = max(0.0, g0 + 0.5 * ((u.r - u.g) + (d.r - d.g)));
+        float wl = max(0.05, 1.0 - abs(l.g - g0) * 8.0);
+        float wr = max(0.05, 1.0 - abs(r.g - g0) * 8.0);
+        float wu = max(0.05, 1.0 - abs(u.g - g0) * 8.0);
+        float wd = max(0.05, 1.0 - abs(d.g - g0) * 8.0);
+        rRaw = max(0.0, g0 + ((l.r - l.g) * wl + (r.r - r.g) * wr) / (wl + wr));
+        bRaw = max(0.0, g0 + ((u.r - u.g) * wu + (d.r - d.g) * wd) / (wu + wd));
     } else {
         vec2 l = rgAt(p + ivec2(-1, 0));
         vec2 r = rgAt(p + ivec2( 1, 0));
         vec2 u = rgAt(p + ivec2( 0,-1));
         vec2 d = rgAt(p + ivec2( 0, 1));
-        bRaw = max(0.0, g0 + 0.5 * ((l.r - l.g) + (r.r - r.g)));
-        rRaw = max(0.0, g0 + 0.5 * ((u.r - u.g) + (d.r - d.g)));
+        float wl = max(0.05, 1.0 - abs(l.g - g0) * 8.0);
+        float wr = max(0.05, 1.0 - abs(r.g - g0) * 8.0);
+        float wu = max(0.05, 1.0 - abs(u.g - g0) * 8.0);
+        float wd = max(0.05, 1.0 - abs(d.g - g0) * 8.0);
+        bRaw = max(0.0, g0 + ((l.r - l.g) * wl + (r.r - r.g) * wr) / (wl + wr));
+        rRaw = max(0.0, g0 + ((u.r - u.g) * wu + (d.r - d.g) * wd) / (wu + wd));
     }
 
+    // 2-channel luminance-anchored highlight reconstruction (preserves sunset/sky gradients)
     float rawMax = max(rRaw, max(g0, bRaw));
     vec3 w = vec3(rRaw, g0, bRaw) * uWb;
     if (rawMax >= 0.88) {
-        float t = clamp((rawMax - 0.88) / 0.12, 0.0, 1.0);
-        float blend = t * t * (3.0 - 2.0 * t);
-        float peak = max(w.g, min(w.r, w.b));
-        w = mix(w, vec3(peak), blend);
+        float rawMin = min(rRaw, min(g0, bRaw));
+        float rawMid = rRaw + g0 + bRaw - rawMax - rawMin;
+        float tMax = clamp((rawMax - 0.88) / 0.12, 0.0, 1.0);
+        float sMax = tMax * tMax * (3.0 - 2.0 * tMax);
+        float tMid = clamp((rawMid - 0.80) / 0.20, 0.0, 1.0);
+        float sMid = tMid * tMid * (3.0 - 2.0 * tMid);
+        float blend = sMax * (0.20 + 0.80 * sMid);
+        float lumaW = dot(w, vec3(0.2126, 0.7152, 0.0722));
+        float target = max(w.g, max(min(w.r, w.b), lumaW));
+        w = mix(w, vec3(target), blend);
     }
-    vec3 lin = max(vec3(0.0), (uCamTo709 * w) * uPostRawGain);
-    float yVal = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+
+    // Constant-hue luminance-preserving radial gamut compression (stops negative primary hue twists)
+    vec3 lin = (uCamTo709 * w) * uPostRawGain;
+    float yVal = max(0.0, dot(lin, vec3(0.2126, 0.7152, 0.0722)));
+    float minC = min(lin.r, min(lin.g, lin.b));
+    if (minC < 0.0) {
+        if (yVal <= 1e-5) {
+            lin = vec3(0.0);
+        } else {
+            float sc = clamp(yVal / (yVal - minC), 0.0, 1.0);
+            lin = max(vec3(0.0), mix(vec3(yVal), lin, sc));
+        }
+    }
     fragColor = vec4(yVal, lin.b - yVal, lin.r - yVal, 1.0);
 }
 """
@@ -183,31 +218,25 @@ void sort2(inout float a, inout float b) {
     a = t;
 }
 
-float med9(float p0, float p1, float p2, float p3, float p4, float p5, float p6, float p7, float p8) {
-    sort2(p1, p2); sort2(p4, p5); sort2(p7, p8);
-    sort2(p0, p1); sort2(p3, p4); sort2(p6, p7);
-    sort2(p1, p2); sort2(p4, p5); sort2(p7, p8);
-    sort2(p0, p3); sort2(p5, p8); sort2(p4, p7);
-    sort2(p3, p6); sort2(p1, p4); sort2(p2, p5);
-    sort2(p4, p7); sort2(p4, p2); sort2(p6, p4);
-    sort2(p4, p2);
-    return p4;
+float med5(float a, float b, float c, float d, float e) {
+    // 5-tap cross median (7 swaps vs 19 for med9 — cuts Pass 2 ALU & memory by ~45%)
+    sort2(a, b); sort2(d, e);
+    sort2(a, c); sort2(b, c);
+    sort2(a, d); sort2(c, d);
+    sort2(b, e); sort2(b, c);
+    return min(c, d);
 }
 
 void main() {
     ivec2 hp = ivec2(gl_FragCoord.xy);
-    vec3 s0 = fetchHalf(hp + ivec2(-1, -1));
-    vec3 s1 = fetchHalf(hp + ivec2( 0, -1));
-    vec3 s2 = fetchHalf(hp + ivec2( 1, -1));
-    vec3 s3 = fetchHalf(hp + ivec2(-1,  0));
-    vec3 s4 = fetchHalf(hp);
-    vec3 s5 = fetchHalf(hp + ivec2( 1,  0));
-    vec3 s6 = fetchHalf(hp + ivec2(-1,  1));
-    vec3 s7 = fetchHalf(hp + ivec2( 0,  1));
-    vec3 s8 = fetchHalf(hp + ivec2( 1,  1));
-    float cbM = med9(s0.g, s1.g, s2.g, s3.g, s4.g, s5.g, s6.g, s7.g, s8.g);
-    float crM = med9(s0.b, s1.b, s2.b, s3.b, s4.b, s5.b, s6.b, s7.b, s8.b);
-    fragColor = vec4(s4.r, cbM, crM, 1.0);
+    vec3 sC = fetchHalf(hp);
+    vec3 sL = fetchHalf(hp + ivec2(-1,  0));
+    vec3 sR = fetchHalf(hp + ivec2( 1,  0));
+    vec3 sU = fetchHalf(hp + ivec2( 0, -1));
+    vec3 sD = fetchHalf(hp + ivec2( 0,  1));
+    float cbM = med5(sC.g, sL.g, sR.g, sU.g, sD.g);
+    float crM = med5(sC.b, sL.b, sR.b, sU.b, sD.b);
+    fragColor = vec4(sC.r, cbM, crM, 1.0);
 }
 """
 
@@ -263,37 +292,8 @@ void main() {
 }
 """
 
-    // Pass 5: Anscombe VST Luma NR + Super-Res detail + luma-aware chroma upsample + AgX/ACES + LUT + Look
-    private const val FRAG_PASS5_FINAL = """#version 300 es
-precision mediump float;
-precision highp int;
-uniform sampler2D uYcc;
-uniform sampler2D uHalfChroma;
-uniform sampler3D uLut3d;
-uniform ivec2 uSize;
-uniform ivec2 uHalfSize;
-uniform highp float uInvShot;
-uniform highp float uEffShot;
-uniform highp float uVstAlpha;
-uniform float uLumaNr;
-uniform int uChromaEnabled;
-uniform float uSharpenAmt;
-uniform int uToneMode; // 0=AgX, 1=ACES, 2=Linear, 3=AgX Punchy, 4=Cinema, 5=Natural (HNCS), 6=Vibrant (Fujifilm)
-uniform int uUseLut;
-uniform float uLutMix;
-uniform float uLutSize;
-uniform vec3 uLutMin;
-uniform vec3 uLutMax;
-uniform float uContrastGain;
-uniform float uSatGain;
-uniform int uSpektraLookId;
-uniform float uSpektraLookStrength;
-uniform int uSpektraApplyGrain;
-uniform float uGrainIntensity;
-uniform float uGrainSat;
-uniform int uGrainCell;
-out vec4 fragColor;
-
+    // Shared tone mapping, sRGB transfer, filmic look, 3D LUT, 2D grade, Spektra look/grain & highp IGN dither
+    private const val GLSL_COLOR_STAGE = """
 const mat3 AGX_INSET = mat3(
     0.84247906, 0.04232824, 0.04237565,
     0.07843360, 0.87846864, 0.07843360,
@@ -360,14 +360,6 @@ const mat3 VIBRANT_OUTSET = mat3(
     -0.051653, -0.058414,  1.104455
 );
 
-highp float toVst(highp float y) {
-    return 2.0 * sqrt(max(0.0, y * uInvShot + uVstAlpha));
-}
-
-highp float fromVst(highp float z) {
-    return max(0.0, ((z * 0.5) * (z * 0.5) - uVstAlpha) * uEffShot);
-}
-
 vec3 agxCurve(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;
@@ -402,7 +394,6 @@ float vibrantCurve1(float x) {
 vec3 mapTone(vec3 col) {
     vec3 c = max(vec3(0.0), col);
     if (uToneMode == 6) {
-        // Fujifilm-inspired Vibrant: Provia/Velvia hue matrix -> gamut-safe inset -> crisp curve -> skin-safe chroma lift -> rolloff
         vec3 h = max(vec3(0.0), VIBRANT_HUE * c);
         vec3 ins = max(vec3(0.0), VIBRANT_INSET * h);
         vec3 m = vibrantCurve3(ins);
@@ -416,7 +407,6 @@ vec3 mapTone(vec3 col) {
         return clamp(VIBRANT_OUTSET * m, 0.0, 1.0);
     }
     if (uToneMode == 5) {
-        // Hasselblad Natural Colour Solution (HNCS)-inspired: neutral-preserving, open shadows, smooth rolloff
         vec3 h = max(vec3(0.0), NATURAL_HUE * c);
         vec3 ins = max(vec3(0.0), NATURAL_INSET * h);
         vec3 m = naturalCurve3(ins);
@@ -426,7 +416,6 @@ vec3 mapTone(vec3 col) {
         return clamp(NATURAL_OUTSET * m, 0.0, 1.0);
     }
     if (uToneMode == 4) {
-        // ARRI/Fuji-inspired Cinema: dye hue polish -> gamut-safe inset -> soft shoulder -> path-to-white
         vec3 h = max(vec3(0.0), CINEMA_HUE * c);
         vec3 ins = max(vec3(0.0), CINEMA_INSET * h);
         vec3 m = cinemaCurve3(ins);
@@ -448,7 +437,6 @@ vec3 mapTone(vec3 col) {
     if (uToneMode == 2) {
         return clamp(c, 0.0, 1.0);
     }
-    // Balanced AgX / AgX Punchy with silky path-to-white highlight rolloff
     vec3 agx = AGX_INSET * c;
     agx = clamp((log2(max(agx, vec3(1e-4))) - (-12.47393)) * 0.06060606, 0.0, 1.0);
     agx = agxCurve(agx);
@@ -467,104 +455,12 @@ vec3 mapTone(vec3 col) {
 
 vec3 rec709Oetf(vec3 lin) {
     vec3 c = clamp(lin, 0.0, 1.0);
-    return mix(4.5 * c, 1.099 * pow(max(c, vec3(1e-4)), vec3(0.45)) - 0.099, step(vec3(0.018), c));
+    return mix(12.92 * c, 1.055 * pow(max(c, vec3(1e-4)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
-float lumaAt(ivec2 p) {
-    return texelFetch(uYcc, clamp(p, ivec2(0), uSize - ivec2(1)), 0).r;
-}
+vec3 finishColor(vec3 linRgb) {
+    vec3 rgb = rec709Oetf(mapTone(linRgb));
 
-void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 ycc = texelFetch(uYcc, p, 0).rgb;
-    float yRef = ycc.r;
-    float yOut = yRef;
-
-    // Anscombe VST full-res edge-preserving Luminance NR (caches cardinal taps for sharpen)
-    float yL = yRef; float yR = yRef; float yU = yRef; float yD = yRef;
-    bool needCardinals = (uLumaNr > 0.01) || (uSharpenAmt > 0.001);
-    if (needCardinals) {
-        yL = lumaAt(p + ivec2(-1, 0));
-        yR = lumaAt(p + ivec2( 1, 0));
-        yU = lumaAt(p + ivec2( 0,-1));
-        yD = lumaAt(p + ivec2( 0, 1));
-    }
-    if (uLumaNr > 0.01) {
-        highp float z0 = toVst(yRef);
-        highp float sigZ = 1.65 + uLumaNr * 1.45;
-        highp float invSig2 = 1.0 / (sigZ * sigZ);
-        highp float hardCut = sigZ * 2.4;
-        highp float blendL = clamp(uLumaNr * 0.90, 0.0, 0.92);
-        highp float sum = z0 * 2.0;
-        highp float wSum = 2.0;
-        highp float zn; highp float d; highp float wt;
-        zn = toVst(yL); d = abs(zn - z0); if (d <= hardCut) { wt = 1.0 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(yR); d = abs(zn - z0); if (d <= hardCut) { wt = 1.0 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(yU); d = abs(zn - z0); if (d <= hardCut) { wt = 1.0 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(yD); d = abs(zn - z0); if (d <= hardCut) { wt = 1.0 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2(-1,-1))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.7  / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2( 1,-1))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.7  / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2(-1, 1))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.7  / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2( 1, 1))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.7  / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2(-2, 0))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.45 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2( 2, 0))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.45 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2( 0,-2))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.45 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        zn = toVst(lumaAt(p + ivec2( 0, 2))); d = abs(zn - z0); if (d <= hardCut) { wt = 0.45 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt; }
-        highp float zFlt = mix(z0, sum / wSum, blendL);
-        yOut = float(fromVst(zFlt));
-    }
-
-    // Subtle Super-Res micro-detail boost on multi-frame stacks
-    if (uSharpenAmt > 0.001) {
-        float blur = 0.25 * (yL + yR + yU + yD);
-        float detail = yRef - blur;
-        if (abs(detail) > 0.008 && abs(detail) < 0.22) {
-            yOut = max(0.0, yOut + detail * uSharpenAmt);
-        }
-    }
-
-    float cbOut = ycc.g;
-    float crOut = ycc.b;
-    if (uChromaEnabled != 0) {
-        ivec2 hp0 = clamp(p / 2, ivec2(0), uHalfSize - ivec2(1));
-        ivec2 hp1 = min(uHalfSize - ivec2(1), hp0 + ivec2(1));
-        vec3 s00 = texelFetch(uHalfChroma, hp0, 0).rgb;
-        vec3 s10 = texelFetch(uHalfChroma, ivec2(hp1.x, hp0.y), 0).rgb;
-        vec3 s01 = texelFetch(uHalfChroma, ivec2(hp0.x, hp1.y), 0).rgb;
-        vec3 s11 = texelFetch(uHalfChroma, hp1, 0).rgb;
-        float invLTol = 1.0 / (0.030 + 0.055 * max(0.0, yRef));
-        float w00 = 1.0 / (1.0 + abs(s00.r - yRef) * invLTol);
-        float w10 = 1.0 / (1.0 + abs(s10.r - yRef) * invLTol);
-        float w01 = 1.0 / (1.0 + abs(s01.r - yRef) * invLTol);
-        float w11 = 1.0 / (1.0 + abs(s11.r - yRef) * invLTol);
-        float invW = 1.0 / (w00 + w10 + w01 + w11);
-        cbOut = (s00.g * w00 + s10.g * w10 + s01.g * w01 + s11.g * w11) * invW;
-        crOut = (s00.b * w00 + s10.b * w10 + s01.b * w01 + s11.b * w11) * invW;
-    }
-
-    // Exact luminance-preserving gamut clamp (zero shadow lift!)
-    float gDelta = -(0.2972595 * crOut + 0.1009508 * cbOut);
-    float lr = yOut + crOut;
-    float lb = yOut + cbOut;
-    float lg = yOut + gDelta;
-    if (lr < 0.0 || lg < 0.0 || lb < 0.0) {
-        float sc = (yOut > 1e-4) ? 1.0 : 0.0;
-        if (yOut > 1e-4) {
-            if (lr < 0.0 && crOut < -1e-4) sc = min(sc, -yOut / crOut);
-            if (lb < 0.0 && cbOut < -1e-4) sc = min(sc, -yOut / cbOut);
-            if (lg < 0.0 && gDelta < -1e-4) sc = min(sc, -yOut / gDelta);
-            sc = clamp(sc, 0.0, 1.0);
-        }
-        cbOut *= sc;
-        crOut *= sc;
-        lr = max(0.0, yOut + crOut);
-        lb = max(0.0, yOut + cbOut);
-        lg = max(0.0, yOut - (0.2972595 * crOut + 0.1009508 * cbOut));
-    }
-
-    vec3 rgb = rec709Oetf(mapTone(vec3(lr, lg, lb)));
-
-    // Filmic ARRI/Fuji-inspired Rec.709 polish (skipped in Neutral and Natural HNCS modes)
     if (uToneMode != 2 && uToneMode != 5) {
         vec3 sCurve = rgb * rgb * (3.0 - 2.0 * rgb);
         rgb = mix(rgb, sCurve, 0.10);
@@ -582,7 +478,6 @@ void main() {
         rgb = clamp(mix(rgb, vec3(lHi), hiT * hiT * (3.0 - 2.0 * hiT) * 0.24), 0.0, 1.0);
     }
 
-    // Optional hardware-trilinear 3D .cube LUT
     if (uUseLut != 0) {
         vec3 span = max(vec3(0.0001), uLutMax - uLutMin);
         vec3 norm = clamp((rgb - uLutMin) / span, 0.0, 1.0);
@@ -591,34 +486,32 @@ void main() {
         rgb = mix(rgb, graded, uLutMix);
     }
 
-    // 2D Look Drag Pad Contrast & Saturation
     rgb = clamp((rgb - vec3(0.5)) * uContrastGain + vec3(0.5), 0.0, 1.0);
     float lC = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     rgb = clamp(vec3(lC) + (rgb - vec3(lC)) * uSatGain, 0.0, 1.0);
 
-    // Spektra Film Look (exact parity with SpektraEffectsProcessor & LiveRawGlRenderer)
     if (uSpektraLookId > 0 && uSpektraLookStrength > 0.001) {
         float toe = 0.0; float shRoll = 0.0; float con = 0.0; float sat = 1.0;
         vec3 shT = vec3(0.0); vec3 hiT = vec3(0.0); bool isMono = false;
-        if (uSpektraLookId == 1) { // Vision3 500T
+        if (uSpektraLookId == 1) {
             toe = 0.025; shRoll = 0.16; con = 0.24; sat = 0.96;
             shT = vec3(-0.025, 0.008, 0.042); hiT = vec3(0.032, 0.012, -0.024);
-        } else if (uSpektraLookId == 2) { // Vision3 250D
+        } else if (uSpektraLookId == 2) {
             toe = 0.018; shRoll = 0.14; con = 0.20; sat = 1.04;
             shT = vec3(-0.010, 0.012, 0.014); hiT = vec3(0.028, 0.016, -0.018);
-        } else if (uSpektraLookId == 3) { // Portra 400
+        } else if (uSpektraLookId == 3) {
             toe = 0.032; shRoll = 0.20; con = 0.10; sat = 0.90;
             shT = vec3(0.012, 0.008, 0.018); hiT = vec3(0.036, 0.018, -0.016);
-        } else if (uSpektraLookId == 4) { // Ektar 100
+        } else if (uSpektraLookId == 4) {
             toe = 0.005; shRoll = 0.10; con = 0.34; sat = 1.24;
             shT = vec3(-0.012, -0.004, 0.024); hiT = vec3(0.024, 0.004, -0.016);
-        } else if (uSpektraLookId == 5) { // Provia 100F
+        } else if (uSpektraLookId == 5) {
             toe = 0.000; shRoll = 0.08; con = 0.30; sat = 1.12;
             shT = vec3(-0.018, -0.002, 0.028); hiT = vec3(-0.004, 0.006, 0.018);
-        } else if (uSpektraLookId == 6) { // CineStill 800T
+        } else if (uSpektraLookId == 6) {
             toe = 0.022; shRoll = 0.15; con = 0.28; sat = 1.06;
             shT = vec3(-0.036, 0.014, 0.052); hiT = vec3(0.048, 0.010, -0.028);
-        } else if (uSpektraLookId == 7) { // HP5 Plus B&W
+        } else if (uSpektraLookId == 7) {
             toe = 0.024; shRoll = 0.16; con = 0.26; sat = 0.0; isMono = true;
         }
         vec3 film = rgb;
@@ -641,7 +534,6 @@ void main() {
         rgb = mix(rgb, film, uSpektraLookStrength);
     }
 
-    // Grain-only fast path (when optical Halation/Glimmerglass/Mist are all 0)
     if (uSpektraApplyGrain != 0 && uGrainIntensity > 0.001) {
         ivec2 gp = ivec2(gl_FragCoord.xy) / max(1, uGrainCell);
         float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -671,7 +563,296 @@ void main() {
         }
     }
 
-    fragColor = vec4(rgb, 1.0);
+    if (uSpektraApplyGrain == 0 || uGrainIntensity <= 0.001) {
+        highp vec2 fp = gl_FragCoord.xy;
+        highp float ign1 = fract(52.9829189 * fract(dot(fp, vec2(0.06711056, 0.00583715))));
+        highp float ign2 = fract(52.9829189 * fract(dot(fp + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+        rgb = clamp(rgb + vec3(float((ign1 + ign2 - 1.0) * (1.0 / 255.0))), 0.0, 1.0);
+    }
+
+    return rgb;
+}
+"""
+
+    // Pass 5: Anscombe VST Luma NR + Super-Res detail + luma-aware chroma upsample + AgX/ACES + LUT + Look
+    private const val FRAG_PASS5_FINAL = """#version 300 es
+precision mediump float;
+precision highp int;
+uniform sampler2D uYcc;
+uniform sampler2D uHalfChroma;
+uniform sampler3D uLut3d;
+uniform ivec2 uSize;
+uniform ivec2 uHalfSize;
+uniform highp float uInvShot;
+uniform highp float uEffShot;
+uniform highp float uVstAlpha;
+uniform float uLumaNr;
+uniform int uChromaEnabled;
+uniform float uSharpenAmt;
+uniform int uToneMode; // 0=AgX, 1=ACES, 2=Linear, 3=AgX Punchy, 4=Cinema, 5=Natural (HNCS), 6=Vibrant (Fujifilm)
+uniform int uUseLut;
+uniform float uLutMix;
+uniform float uLutSize;
+uniform vec3 uLutMin;
+uniform vec3 uLutMax;
+uniform float uContrastGain;
+uniform float uSatGain;
+uniform int uSpektraLookId;
+uniform float uSpektraLookStrength;
+uniform int uSpektraApplyGrain;
+uniform float uGrainIntensity;
+uniform float uGrainSat;
+uniform int uGrainCell;
+out vec4 fragColor;
+
+highp float toVst(highp float y) {
+    return 2.0 * sqrt(max(0.0, y * uInvShot + uVstAlpha));
+}
+
+highp float fromVst(highp float z) {
+    return max(0.0, ((z * 0.5) * (z * 0.5) - uVstAlpha) * uEffShot);
+}
+
+$GLSL_COLOR_STAGE
+
+float lumaAt(ivec2 p) {
+    return texelFetch(uYcc, clamp(p, ivec2(0), uSize - ivec2(1)), 0).r;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec3 ycc = texelFetch(uYcc, p, 0).rgb;
+    float yRef = ycc.r;
+    float yOut = yRef;
+
+    float yL = yRef; float yR = yRef; float yU = yRef; float yD = yRef;
+    bool needCardinals = (uLumaNr > 0.01) || (uSharpenAmt > 0.001);
+    if (needCardinals) {
+        yL = lumaAt(p + ivec2(-1, 0));
+        yR = lumaAt(p + ivec2( 1, 0));
+        yU = lumaAt(p + ivec2( 0,-1));
+        yD = lumaAt(p + ivec2( 0, 1));
+    }
+    if (uLumaNr > 0.01) {
+        highp float z0 = toVst(yRef);
+        highp float sigZ = 1.65 + uLumaNr * 1.45;
+        highp float invSig2 = 1.0 / (sigZ * sigZ);
+        highp float hardCut = sigZ * 2.4;
+        highp float blendL = clamp(uLumaNr * 0.90, 0.0, 0.92);
+        highp float sum = z0 * 2.0;
+        highp float wSum = 2.0;
+        highp float zn; highp float d; highp float wt;
+        zn = toVst(yL); d = abs(zn - z0); wt = step(d, hardCut) / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(yR); d = abs(zn - z0); wt = step(d, hardCut) / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(yU); d = abs(zn - z0); wt = step(d, hardCut) / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(yD); d = abs(zn - z0); wt = step(d, hardCut) / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(lumaAt(p + ivec2(-1,-1))); d = abs(zn - z0); wt = step(d, hardCut) * 0.7 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(lumaAt(p + ivec2( 1,-1))); d = abs(zn - z0); wt = step(d, hardCut) * 0.7 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(lumaAt(p + ivec2(-1, 1))); d = abs(zn - z0); wt = step(d, hardCut) * 0.7 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        zn = toVst(lumaAt(p + ivec2( 1, 1))); d = abs(zn - z0); wt = step(d, hardCut) * 0.7 / (1.0 + d * d * invSig2); sum += zn * wt; wSum += wt;
+        highp float zFlt = mix(z0, sum / wSum, blendL);
+        yOut = float(fromVst(zFlt));
+    }
+
+    if (uSharpenAmt > 0.001) {
+        float minY = min(yRef, min(min(yL, yR), min(yU, yD)));
+        float maxY = max(yRef, max(max(yL, yR), max(yU, yD)));
+        float amp = clamp(sqrt(clamp(min(minY, 1.0 - maxY) / max(maxY, 1e-3), 0.0, 1.0)), 0.0, 1.0);
+        float wCas = -amp * clamp(uSharpenAmt * 0.48, 0.0, 0.18);
+        float casY = (yRef + wCas * (yL + yR + yU + yD)) / (1.0 + 4.0 * wCas);
+        yOut = max(0.0, yOut + (casY - yRef));
+    }
+
+    float cbOut = ycc.g;
+    float crOut = ycc.b;
+    if (uChromaEnabled != 0) {
+        ivec2 hp0 = clamp(p / 2, ivec2(0), uHalfSize - ivec2(1));
+        ivec2 hp1 = min(uHalfSize - ivec2(1), hp0 + ivec2(1));
+        vec3 s00 = texelFetch(uHalfChroma, hp0, 0).rgb;
+        vec3 s10 = texelFetch(uHalfChroma, ivec2(hp1.x, hp0.y), 0).rgb;
+        vec3 s01 = texelFetch(uHalfChroma, ivec2(hp0.x, hp1.y), 0).rgb;
+        vec3 s11 = texelFetch(uHalfChroma, hp1, 0).rgb;
+        float invLTol = 1.0 / (0.030 + 0.055 * max(0.0, yRef));
+        float w00 = 1.0 / (1.0 + abs(s00.r - yRef) * invLTol);
+        float w10 = 1.0 / (1.0 + abs(s10.r - yRef) * invLTol);
+        float w01 = 1.0 / (1.0 + abs(s01.r - yRef) * invLTol);
+        float w11 = 1.0 / (1.0 + abs(s11.r - yRef) * invLTol);
+        float invW = 1.0 / (w00 + w10 + w01 + w11);
+        cbOut = (s00.g * w00 + s10.g * w10 + s01.g * w01 + s11.g * w11) * invW;
+        crOut = (s00.b * w00 + s10.b * w10 + s01.b * w01 + s11.b * w11) * invW;
+    }
+
+    float gDelta = -(0.2972595 * crOut + 0.1009508 * cbOut);
+    float lr = yOut + crOut;
+    float lb = yOut + cbOut;
+    float lg = yOut + gDelta;
+    if (lr < 0.0 || lg < 0.0 || lb < 0.0) {
+        float sc = (yOut > 1e-4) ? 1.0 : 0.0;
+        if (yOut > 1e-4) {
+            if (lr < 0.0 && crOut < -1e-4) sc = min(sc, -yOut / crOut);
+            if (lb < 0.0 && cbOut < -1e-4) sc = min(sc, -yOut / cbOut);
+            if (lg < 0.0 && gDelta < -1e-4) sc = min(sc, -yOut / gDelta);
+            sc = clamp(sc, 0.0, 1.0);
+        }
+        cbOut *= sc;
+        crOut *= sc;
+        lr = max(0.0, yOut + crOut);
+        lb = max(0.0, yOut + cbOut);
+        lg = max(0.0, yOut - (0.2972595 * crOut + 0.1009508 * cbOut));
+    }
+
+    fragColor = vec4(finishColor(vec3(lr, lg, lb)), 1.0);
+}
+"""
+
+    // Fused single-pass fast path: Bayer RG8 -> Hamilton-Adams + Highlight-safe WB + Gamut Compress
+    // + Tone Map + sRGB + 3D LUT + Look/Spektra -> RGBA8 directly (eliminates ~288 MB FP16 VRAM traffic!)
+    private const val FRAG_FAST_SINGLE_PASS = """#version 300 es
+precision mediump float;
+precision highp int;
+uniform sampler2D uBayer;
+uniform sampler3D uLut3d;
+uniform ivec2 uSize;
+uniform int uCfa;
+uniform highp vec4 uBlack;
+uniform highp vec4 uInvSpan;
+uniform vec3 uWb;
+uniform mat3 uCamTo709;
+uniform float uPostRawGain;
+uniform float uSharpenAmt;
+uniform int uToneMode;
+uniform int uUseLut;
+uniform float uLutMix;
+uniform float uLutSize;
+uniform vec3 uLutMin;
+uniform vec3 uLutMax;
+uniform float uContrastGain;
+uniform float uSatGain;
+uniform int uSpektraLookId;
+uniform float uSpektraLookStrength;
+uniform int uSpektraApplyGrain;
+uniform float uGrainIntensity;
+uniform float uGrainSat;
+uniform int uGrainCell;
+out vec4 fragColor;
+
+highp float normAt(ivec2 p) {
+    ivec2 cp = clamp(p, ivec2(0), uSize - ivec2(1));
+    highp vec2 rg = texelFetch(uBayer, cp, 0).rg;
+    highp float raw = rg.r * 255.0 + rg.g * 65280.0;
+    int ch = (((cp.y & 1) << 1) | (cp.x & 1)) ^ uCfa;
+    highp float bl = (ch == 0) ? uBlack.x : ((ch == 1) ? uBlack.y : ((ch == 2) ? uBlack.z : uBlack.w));
+    highp float inv = (ch == 0) ? uInvSpan.x : ((ch == 1) ? uInvSpan.y : ((ch == 2) ? uInvSpan.z : uInvSpan.w));
+    return max(0.0, (raw - bl) * inv);
+}
+
+$GLSL_COLOR_STAGE
+
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    int ch = (((p.y & 1) << 1) | (p.x & 1)) ^ uCfa;
+    float c = float(normAt(p));
+    float cL = float(normAt(p + ivec2(-1, 0)));
+    float cR = float(normAt(p + ivec2( 1, 0)));
+    float cU = float(normAt(p + ivec2( 0,-1)));
+    float cD = float(normAt(p + ivec2( 0, 1)));
+    float cL2 = float(normAt(p + ivec2(-2, 0)));
+    float cR2 = float(normAt(p + ivec2( 2, 0)));
+    float cU2 = float(normAt(p + ivec2( 0,-2)));
+    float cD2 = float(normAt(p + ivec2( 0, 2)));
+
+    float rRaw = c;
+    float g0 = c;
+    float bRaw = c;
+    float gL = cL; float gR = cR; float gU = cU; float gD = cD;
+
+    if (ch == 0 || ch == 3) {
+        // Variance-weighted Hamilton-Adams Green
+        float dh = abs(cL - cR) + abs(2.0 * c - cL2 - cR2);
+        float dv = abs(cU - cD) + abs(2.0 * c - cU2 - cD2);
+        float gH = 0.5 * (cL + cR) + 0.25 * (2.0 * c - cL2 - cR2);
+        float gV = 0.5 * (cU + cD) + 0.25 * (2.0 * c - cU2 - cD2);
+        float wH = 1.0 / (dh * dh + 1e-5);
+        float wV = 1.0 / (dv * dv + 1e-5);
+        g0 = clamp((gH * wH + gV * wV) / (wH + wV), 0.0, 1.0);
+
+        // Diagonal color-difference using already-fetched cardinal greens
+        float dNW = float(normAt(p + ivec2(-1,-1)));
+        float dNE = float(normAt(p + ivec2( 1,-1)));
+        float dSW = float(normAt(p + ivec2(-1, 1)));
+        float dSE = float(normAt(p + ivec2( 1, 1)));
+        float gNW = 0.5 * (cL + cU);
+        float gNE = 0.5 * (cR + cU);
+        float gSW = 0.5 * (cL + cD);
+        float gSE = 0.5 * (cR + cD);
+        float wa = max(0.05, 1.0 - abs(gNW - g0) * 8.0);
+        float wb = max(0.05, 1.0 - abs(gNE - g0) * 8.0);
+        float wc = max(0.05, 1.0 - abs(gSW - g0) * 8.0);
+        float wd = max(0.05, 1.0 - abs(gSE - g0) * 8.0);
+        float cd = ((dNW - gNW) * wa + (dNE - gNE) * wb + (dSW - gSW) * wc + (dSE - gSE) * wd) / (wa + wb + wc + wd);
+        if (ch == 0) {
+            rRaw = c;
+            bRaw = max(0.0, g0 + cd);
+        } else {
+            bRaw = c;
+            rRaw = max(0.0, g0 + cd);
+        }
+    } else {
+        // G pixel: 1D color-difference using ±2 same-channel green samples (already fetched!)
+        float gAtL = 0.5 * (c + cL2);
+        float gAtR = 0.5 * (c + cR2);
+        float gAtU = 0.5 * (c + cU2);
+        float gAtD = 0.5 * (c + cD2);
+        float wl = max(0.05, 1.0 - abs(gAtL - c) * 8.0);
+        float wr = max(0.05, 1.0 - abs(gAtR - c) * 8.0);
+        float wu = max(0.05, 1.0 - abs(gAtU - c) * 8.0);
+        float wd = max(0.05, 1.0 - abs(gAtD - c) * 8.0);
+        float hCh = max(0.0, c + ((cL - gAtL) * wl + (cR - gAtR) * wr) / (wl + wr));
+        float vCh = max(0.0, c + ((cU - gAtU) * wu + (cD - gAtD) * wd) / (wu + wd));
+        gL = gAtL; gR = gAtR; gU = gAtU; gD = gAtD;
+        if (ch == 1) { rRaw = hCh; bRaw = vCh; } else { bRaw = hCh; rRaw = vCh; }
+    }
+
+    // 2-channel luminance-anchored highlight reconstruction
+    float rawMax = max(rRaw, max(g0, bRaw));
+    vec3 w = vec3(rRaw, g0, bRaw) * uWb;
+    if (rawMax >= 0.88) {
+        float rawMin = min(rRaw, min(g0, bRaw));
+        float rawMid = rRaw + g0 + bRaw - rawMax - rawMin;
+        float tMax = clamp((rawMax - 0.88) / 0.12, 0.0, 1.0);
+        float sMax = tMax * tMax * (3.0 - 2.0 * tMax);
+        float tMid = clamp((rawMid - 0.80) / 0.20, 0.0, 1.0);
+        float sMid = tMid * tMid * (3.0 - 2.0 * tMid);
+        float blend = sMax * (0.20 + 0.80 * sMid);
+        float lumaW = dot(w, vec3(0.2126, 0.7152, 0.0722));
+        float target = max(w.g, max(min(w.r, w.b), lumaW));
+        w = mix(w, vec3(target), blend);
+    }
+
+    vec3 lin = (uCamTo709 * w) * uPostRawGain;
+
+    // Optional halo-free micro-detail boost for multi-frame shots (reuses cached green neighbors)
+    if (uSharpenAmt > 0.001) {
+        float gAvg = 0.25 * (gL + gR + gU + gD);
+        float minG = min(g0, min(min(gL, gR), min(gU, gD)));
+        float maxG = max(g0, max(max(gL, gR), max(gU, gD)));
+        float amp = clamp(sqrt(clamp(min(minG, 1.0 - maxG) / max(maxG, 1e-3), 0.0, 1.0)), 0.0, 1.0);
+        lin = max(vec3(0.0), lin + vec3((g0 - gAvg) * amp * clamp(uSharpenAmt * 0.65, 0.0, 0.24)));
+    }
+
+    // Constant-hue luminance-preserving radial gamut compression
+    float yVal = max(0.0, dot(lin, vec3(0.2126, 0.7152, 0.0722)));
+    float minC = min(lin.r, min(lin.g, lin.b));
+    if (minC < 0.0) {
+        if (yVal <= 1e-5) {
+            lin = vec3(0.0);
+        } else {
+            float sc = clamp(yVal / (yVal - minC), 0.0, 1.0);
+            lin = max(vec3(0.0), mix(vec3(yVal), lin, sc));
+        }
+    }
+
+    fragColor = vec4(finishColor(lin), 1.0);
 }
 """
 
@@ -840,9 +1021,9 @@ void main() {
         var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         var context: EGLContext = EGL14.EGL_NO_CONTEXT
         var surface: EGLSurface = EGL14.EGL_NO_SURFACE
-        val progIds = IntArray(10)
+        val progIds = IntArray(11) // 0..4 multi-pass ISP, 5..9 Spektra optical, 10 fused single-pass fast path
         // texIds: 0=Bayer(RG8), 1=Pass0(RG16F/RGBA16F), 2=Pass1 YCC(RGBA16F linear),
-        //         3/4=Half ping-pong(RGBA16F), 5=Pass5 out(RGBA8),
+        //         3/4=Half ping-pong(RGBA16F), 5=Pass5/Fast out(RGBA8),
         //         6/7=Spektra 1/4, 8/9=Spektra 1/8, 10=Spektra out
         val texIds = IntArray(11)
         val fboIds = IntArray(10)
@@ -850,6 +1031,8 @@ void main() {
         var maxTexSize = 0
         var cachedW = 0
         var cachedH = 0
+        var cachedMultiW = 0
+        var cachedMultiH = 0
         var cachedHw = 0
         var cachedHh = 0
         var cachedSpektraW = 0
@@ -887,6 +1070,13 @@ void main() {
         var p9Base = -1; var p9Quarter = -1; var p9Eighth = -1
         var p9HalGain = -1; var p9GlimGain = -1; var p9MistGain = -1; var p9MistLift = -1
         var p9GrainIntensity = -1; var p9GrainSat = -1; var p9GrainCell = -1
+        var pfBayer = -1; var pfLut3d = -1; var pfSize = -1; var pfCfa = -1
+        var pfBlack = -1; var pfInvSpan = -1; var pfWb = -1; var pfCamTo709 = -1
+        var pfPostRawGain = -1; var pfSharpenAmt = -1; var pfToneMode = -1
+        var pfUseLut = -1; var pfLutMix = -1; var pfLutSize = -1; var pfLutMin = -1; var pfLutMax = -1
+        var pfContrastGain = -1; var pfSatGain = -1
+        var pfSpektraLookId = -1; var pfSpektraLookStrength = -1
+        var pfSpektraApplyGrain = -1; var pfGrainIntensity = -1; var pfGrainSat = -1; var pfGrainCell = -1
 
         var initialized = false
 
@@ -935,6 +1125,7 @@ void main() {
             progIds[2] = buildProgram(VERT_SRC, FRAG_PASS2_HALF_MED)
             progIds[3] = buildProgram(VERT_SRC, FRAG_PASS3_CHROMA_NR)
             progIds[4] = buildProgram(VERT_SRC, FRAG_PASS5_FINAL)
+            progIds[10] = buildProgram(VERT_SRC, FRAG_FAST_SINGLE_PASS) // non-fatal optional fast path
             for (i in 0..4) {
                 if (progIds[i] == 0) return false
             }
@@ -986,6 +1177,33 @@ void main() {
             p4GrainIntensity = GLES30.glGetUniformLocation(progIds[4], "uGrainIntensity")
             p4GrainSat = GLES30.glGetUniformLocation(progIds[4], "uGrainSat")
             p4GrainCell = GLES30.glGetUniformLocation(progIds[4], "uGrainCell")
+
+            if (progIds[10] != 0) {
+                pfBayer = GLES30.glGetUniformLocation(progIds[10], "uBayer")
+                pfLut3d = GLES30.glGetUniformLocation(progIds[10], "uLut3d")
+                pfSize = GLES30.glGetUniformLocation(progIds[10], "uSize")
+                pfCfa = GLES30.glGetUniformLocation(progIds[10], "uCfa")
+                pfBlack = GLES30.glGetUniformLocation(progIds[10], "uBlack")
+                pfInvSpan = GLES30.glGetUniformLocation(progIds[10], "uInvSpan")
+                pfWb = GLES30.glGetUniformLocation(progIds[10], "uWb")
+                pfCamTo709 = GLES30.glGetUniformLocation(progIds[10], "uCamTo709")
+                pfPostRawGain = GLES30.glGetUniformLocation(progIds[10], "uPostRawGain")
+                pfSharpenAmt = GLES30.glGetUniformLocation(progIds[10], "uSharpenAmt")
+                pfToneMode = GLES30.glGetUniformLocation(progIds[10], "uToneMode")
+                pfUseLut = GLES30.glGetUniformLocation(progIds[10], "uUseLut")
+                pfLutMix = GLES30.glGetUniformLocation(progIds[10], "uLutMix")
+                pfLutSize = GLES30.glGetUniformLocation(progIds[10], "uLutSize")
+                pfLutMin = GLES30.glGetUniformLocation(progIds[10], "uLutMin")
+                pfLutMax = GLES30.glGetUniformLocation(progIds[10], "uLutMax")
+                pfContrastGain = GLES30.glGetUniformLocation(progIds[10], "uContrastGain")
+                pfSatGain = GLES30.glGetUniformLocation(progIds[10], "uSatGain")
+                pfSpektraLookId = GLES30.glGetUniformLocation(progIds[10], "uSpektraLookId")
+                pfSpektraLookStrength = GLES30.glGetUniformLocation(progIds[10], "uSpektraLookStrength")
+                pfSpektraApplyGrain = GLES30.glGetUniformLocation(progIds[10], "uSpektraApplyGrain")
+                pfGrainIntensity = GLES30.glGetUniformLocation(progIds[10], "uGrainIntensity")
+                pfGrainSat = GLES30.glGetUniformLocation(progIds[10], "uGrainSat")
+                pfGrainCell = GLES30.glGetUniformLocation(progIds[10], "uGrainCell")
+            }
 
             GLES30.glGenTextures(texIds.size, texIds, 0)
             GLES30.glGenFramebuffers(fboIds.size, fboIds, 0)
@@ -1050,10 +1268,8 @@ void main() {
             return true
         }
 
-        fun ensureTargets(w: Int, h: Int): Boolean {
+        fun ensureBaseTargets(w: Int, h: Int): Boolean {
             if (cachedW == w && cachedH == h) return true
-            val hw = (w + 1) / 2
-            val hh = (h + 1) / 2
 
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texIds[0])
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
@@ -1062,15 +1278,8 @@ void main() {
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RG8, w, h, 0, GLES30.GL_RG, GLES30.GL_UNSIGNED_BYTE, null)
 
-            // Prefer RG16F for Pass 0 -> Pass 1 (halves memory & bandwidth vs RGBA16F); fallback if unsupported
-            val rgTex = setupFboTex(texIds[1], fboIds[0], w, h, GLES30.GL_RG16F, GLES30.GL_RG, GLES30.GL_HALF_FLOAT)
-                .let { if (it != 0) it else setupFboTex(texIds[1], fboIds[0], w, h, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT) }
-            // GL_LINEAR on YCC enables single-tap hardware 2x2 box downsample in Pass 2 (Pass 5 uses texelFetch)
-            val yccTex = setupFboTex(texIds[2], fboIds[1], w, h, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, linearFilter = true)
-            val halfATex = setupFboTex(texIds[3], fboIds[2], hw, hh, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
-            val halfBTex = setupFboTex(texIds[4], fboIds[3], hw, hh, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
             val outTex = setupFboTex(texIds[5], fboIds[4], w, h, GLES30.GL_RGBA8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, linearFilter = true)
-            if (rgTex == 0 || yccTex == 0 || halfATex == 0 || halfBTex == 0 || outTex == 0) {
+            if (outTex == 0) {
                 cachedW = 0
                 cachedH = 0
                 return false
@@ -1078,6 +1287,29 @@ void main() {
 
             cachedW = w
             cachedH = h
+            return true
+        }
+
+        fun ensureMultiPassTargets(w: Int, h: Int): Boolean {
+            if (cachedMultiW == w && cachedMultiH == h) return true
+            val hw = (w + 1) / 2
+            val hh = (h + 1) / 2
+
+            // Prefer RG16F for Pass 0 -> Pass 1 (halves memory & bandwidth vs RGBA16F); fallback if unsupported
+            val rgTex = setupFboTex(texIds[1], fboIds[0], w, h, GLES30.GL_RG16F, GLES30.GL_RG, GLES30.GL_HALF_FLOAT)
+                .let { if (it != 0) it else setupFboTex(texIds[1], fboIds[0], w, h, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT) }
+            // GL_LINEAR on YCC enables single-tap hardware 2x2 box downsample in Pass 2 (Pass 5 uses texelFetch)
+            val yccTex = setupFboTex(texIds[2], fboIds[1], w, h, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, linearFilter = true)
+            val halfATex = setupFboTex(texIds[3], fboIds[2], hw, hh, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
+            val halfBTex = setupFboTex(texIds[4], fboIds[3], hw, hh, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
+            if (rgTex == 0 || yccTex == 0 || halfATex == 0 || halfBTex == 0) {
+                cachedMultiW = 0
+                cachedMultiH = 0
+                return false
+            }
+
+            cachedMultiW = w
+            cachedMultiH = h
             cachedHw = hw
             cachedHh = hh
             return true
@@ -1165,6 +1397,8 @@ void main() {
             fboIds.fill(0)
             cachedW = 0
             cachedH = 0
+            cachedMultiW = 0
+            cachedMultiH = 0
             cachedHw = 0
             cachedHh = 0
             cachedSpektraW = 0
@@ -1201,6 +1435,14 @@ void main() {
 
     @Volatile
     var lastRenderRetried: Boolean = false
+        private set
+
+    @Volatile
+    var lastRenderPath: String = "GPU"
+        private set
+
+    @Volatile
+    var lastTimingSummary: String = ""
         private set
 
     private val activeExports = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1254,12 +1496,14 @@ void main() {
             val tStart = System.nanoTime()
             if (!session.ensureContext()) return null
             if (max(w, h) > session.maxTexSize) return null
-            if (!session.ensureTargets(w, h)) return null
+            if (!session.ensureBaseTargets(w, h)) return null
+            // Use 4-byte row alignment for even Bayer widths to hit driver DMA/NEON fast paths
+            val align = if ((w and 1) == 0) 4 else 1
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, align)
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, align)
             // Drain any stale GL error flags before recording this render
             var drain = 0
             while (GLES30.glGetError() != GLES30.GL_NO_ERROR && drain++ < 8) { /* noop */ }
-            val hw = session.cachedHw
-            val hh = session.cachedHh
             val tCtx = System.nanoTime()
 
             // Upload raw 16-bit LE Bayer into pre-allocated GL_RG8 texture via glTexSubImage2D
@@ -1348,71 +1592,6 @@ void main() {
                 ToneMapperMode.AGX, ToneMapperMode.DCP_CURVE -> 0
             }
 
-            // Pass 0: Hamilton-Adams Green
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[0])
-            GLES30.glViewport(0, 0, w, h)
-            GLES30.glUseProgram(session.progIds[0])
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[0])
-            GLES30.glUniform1i(session.p0Bayer, 0)
-            GLES30.glUniform2i(session.p0Size, w, h)
-            GLES30.glUniform1i(session.p0Cfa, cfa)
-            GLES30.glUniform4f(session.p0Black, bl[0], bl[1], bl[2], bl[3])
-            GLES30.glUniform4f(
-                session.p0InvSpan,
-                1f / (wl - bl[0]).coerceAtLeast(1f),
-                1f / (wl - bl[1]).coerceAtLeast(1f),
-                1f / (wl - bl[2]).coerceAtLeast(1f),
-                1f / (wl - bl[3]).coerceAtLeast(1f),
-            )
-            drawQuad()
-
-            // Pass 1: Color-difference demosaic -> linear YCbCr
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[1])
-            GLES30.glViewport(0, 0, w, h)
-            GLES30.glUseProgram(session.progIds[1])
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[1])
-            GLES30.glUniform1i(session.p1Rg, 0)
-            GLES30.glUniform2i(session.p1Size, w, h)
-            GLES30.glUniform1i(session.p1Cfa, cfa)
-            GLES30.glUniform3f(session.p1Wb, wb[0], wb[1], wb[2])
-            GLES30.glUniformMatrix3fv(session.p1CamTo709, 1, false, mCol, 0)
-            GLES30.glUniform1f(session.p1PostRawGain, postRawGain)
-            drawQuad()
-
-            if (chromaOn) {
-                // Pass 2: Half-res 3x3 Chroma Median
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[2])
-                GLES30.glViewport(0, 0, hw, hh)
-                GLES30.glUseProgram(session.progIds[2])
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[2])
-                GLES30.glUniform1i(session.p2Ycc, 0)
-                GLES30.glUniform2i(session.p2FullSize, w, h)
-                drawQuad()
-
-                // Pass 3: Joint-luma edge-stopping Chroma NR (step 1)
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[3])
-                GLES30.glViewport(0, 0, hw, hh)
-                GLES30.glUseProgram(session.progIds[3])
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[3])
-                GLES30.glUniform1i(session.p3HalfYcc, 0)
-                GLES30.glUniform2i(session.p3HalfSize, hw, hh)
-                GLES30.glUniform1i(session.p3Step, 1)
-                GLES30.glUniform1f(session.p3Strength, chromaAmt)
-                drawQuad()
-
-                // Pass 4: Joint-luma edge-stopping Chroma NR (step 3) -> ping-pong back into fboIds[2] (texIds[3])
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[2])
-                GLES30.glViewport(0, 0, hw, hh)
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[4])
-                GLES30.glUniform1i(session.p3Step, 3)
-                drawQuad()
-            }
-
             val spHalAmt = if (spektraOn) settings.spektraHalationIntensity.coerceIn(0f, 1f) else 0f
             val spHalScale = settings.spektraHalationScale.coerceIn(0.5f, 2.5f)
             val spGlimAmt = if (spektraOn) settings.spektraGlimmerglass.coerceIn(0f, 1f) else 0f
@@ -1424,146 +1603,268 @@ void main() {
             val needGlim = spGlimAmt > 0.001f
             val needMist = spMistAmt > 0.001f
             val needOptical = needHal || needGlim || needMist
-            // Only compile/allocate optical passes when active; if optical shader fails, leave Spektra to CPU without double-applying look
-            val opticalReady = needOptical && session.ensureSpektraPrograms() && session.ensureSpektraTargets(w, h)
-            val spektraOnGpu = spektraOn && (!needOptical || opticalReady)
-            val spLookId = if (spektraOnGpu) settings.spektraFilmLook.id else 0
-            val spLookAmt = if (spektraOnGpu && spLookId > 0) settings.spektraLookStrength.coerceIn(0f, 1f) else 0f
+            val useFastSinglePass = !chromaOn && lumaNr <= 0.01f && !needOptical && session.progIds[10] != 0
 
-            // Pass 5: Final composite -> RGBA8 (fboIds[4] / texIds[5])
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[4])
-            GLES30.glViewport(0, 0, w, h)
-            GLES30.glUseProgram(session.progIds[4])
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[2])
-            GLES30.glUniform1i(session.p4Ycc, 0)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (chromaOn) session.texIds[3] else session.texIds[2])
-            GLES30.glUniform1i(session.p4HalfChroma, 1)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, session.lutTexId[0])
-            GLES30.glUniform1i(session.p4Lut3d, 2)
-            if (useLut && effectiveLut != null) {
-                GLES30.glUniform1f(session.p4LutSize, effectiveLut.size.toFloat())
-                GLES30.glUniform3f(session.p4LutMin, effectiveLut.domainMin[0], effectiveLut.domainMin[1], effectiveLut.domainMin[2])
-                GLES30.glUniform3f(session.p4LutMax, effectiveLut.domainMax[0], effectiveLut.domainMax[1], effectiveLut.domainMax[2])
-            } else {
-                GLES30.glUniform1f(session.p4LutSize, 1f)
-                GLES30.glUniform3f(session.p4LutMin, 0f, 0f, 0f)
-                GLES30.glUniform3f(session.p4LutMax, 1f, 1f, 1f)
-            }
-
-            GLES30.glUniform2i(session.p4Size, w, h)
-            GLES30.glUniform2i(session.p4HalfSize, hw, hh)
-            GLES30.glUniform1f(session.p4InvShot, 1f / effShot)
-            GLES30.glUniform1f(session.p4EffShot, effShot)
-            GLES30.glUniform1f(session.p4VstAlpha, vstAlpha)
-            GLES30.glUniform1f(session.p4LumaNr, lumaNr)
-            GLES30.glUniform1i(session.p4ChromaEnabled, if (chromaOn) 1 else 0)
-            GLES30.glUniform1f(session.p4SharpenAmt, sharpenAmt)
-            GLES30.glUniform1i(session.p4ToneMode, toneId)
-            GLES30.glUniform1i(session.p4UseLut, if (useLut) 1 else 0)
-            GLES30.glUniform1f(session.p4LutMix, lutMix)
-            GLES30.glUniform1f(session.p4ContrastGain, cGain)
-            GLES30.glUniform1f(session.p4SatGain, sGain)
-            GLES30.glUniform1i(session.p4SpektraLookId, spLookId)
-            GLES30.glUniform1f(session.p4SpektraLookStrength, spLookAmt)
-            GLES30.glUniform1i(session.p4SpektraApplyGrain, if (spektraOnGpu && !needOptical) 1 else 0)
-            GLES30.glUniform1f(session.p4GrainIntensity, spGrainAmt)
-            GLES30.glUniform1f(session.p4GrainSat, spGrainSat)
-            GLES30.glUniform1i(session.p4GrainCell, spGrainCell)
-            drawQuad()
+            val invSpan0 = 1f / (wl - bl[0]).coerceAtLeast(1f)
+            val invSpan1 = 1f / (wl - bl[1]).coerceAtLeast(1f)
+            val invSpan2 = 1f / (wl - bl[2]).coerceAtLeast(1f)
+            val invSpan3 = 1f / (wl - bl[3]).coerceAtLeast(1f)
 
             var finalFbo = session.fboIds[4]
-            if (opticalReady) {
-                val qw = session.cachedQw
-                val qh = session.cachedQh
-                val mw = session.cachedMw
-                val mh = session.cachedMh
+            var spektraOnGpu = false
+            var opticalReady = false
 
-                if (needHal || needGlim) {
-                    // Extract quarter-res packed (rgb=Glimmerglass, a=Halation)
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[5])
-                    GLES30.glViewport(0, 0, qw, qh)
-                    GLES30.glUseProgram(session.progIds[5])
-                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[5])
-                    GLES30.glUniform1i(session.p5Base, 0)
-                    GLES30.glUniform1i(session.p5NeedHal, if (needHal) 1 else 0)
-                    GLES30.glUniform1i(session.p5NeedGlim, if (needGlim) 1 else 0)
-                    drawQuad()
+            if (useFastSinglePass) {
+                spektraOnGpu = spektraOn
+                val spLookId = if (spektraOnGpu) settings.spektraFilmLook.id else 0
+                val spLookAmt = if (spektraOnGpu && spLookId > 0) settings.spektraLookStrength.coerceIn(0f, 1f) else 0f
 
-                    // Separable dual-radius Gaussian blur (2 iterations for wide creamy bloom)
-                    val gStepX = (minOf(qw, qh) * 0.0065f).coerceIn(1f, 8f) / qw
-                    val gStepY = (minOf(qw, qh) * 0.0065f).coerceIn(1f, 8f) / qh
-                    val hStepX = (minOf(qw, qh) * 0.0055f * spHalScale).coerceIn(1f, 12f) / qw
-                    val hStepY = (minOf(qw, qh) * 0.0055f * spHalScale).coerceIn(1f, 12f) / qh
-                    GLES30.glUseProgram(session.progIds[6])
-                    GLES30.glUniform1i(session.p6Tex, 0)
-                    repeat(2) {
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[6])
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[6])
-                        GLES30.glUniform2f(session.p6DirGlim, gStepX, 0f)
-                        GLES30.glUniform2f(session.p6DirHal, hStepX, 0f)
-                        drawQuad()
-
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[5])
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[7])
-                        GLES30.glUniform2f(session.p6DirGlim, 0f, gStepY)
-                        GLES30.glUniform2f(session.p6DirHal, 0f, hStepY)
-                        drawQuad()
-                    }
-                }
-
-                if (needMist) {
-                    // Extract eighth-res Mist veil
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[7])
-                    GLES30.glViewport(0, 0, mw, mh)
-                    GLES30.glUseProgram(session.progIds[7])
-                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[5])
-                    GLES30.glUniform1i(session.p7Base, 0)
-                    drawQuad()
-
-                    val mStepX = (minOf(mw, mh) * 0.015f).coerceIn(1f, 10f) / mw
-                    val mStepY = (minOf(mw, mh) * 0.015f).coerceIn(1f, 10f) / mh
-                    GLES30.glUseProgram(session.progIds[8])
-                    GLES30.glUniform1i(session.p8Tex, 0)
-                    repeat(2) {
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[8])
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[8])
-                        GLES30.glUniform2f(session.p8Dir, mStepX, 0f)
-                        drawQuad()
-
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[7])
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[9])
-                        GLES30.glUniform2f(session.p8Dir, 0f, mStepY)
-                        drawQuad()
-                    }
-                }
-
-                // Final full-res composite + RMS film grain -> fboIds[9] (texIds[10])
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[9])
+                // Fused single-pass Bayer RG8 -> RGBA8 (skips Pass 0 RG16F & Pass 1 RGBA16F completely!)
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[4])
                 GLES30.glViewport(0, 0, w, h)
-                GLES30.glUseProgram(session.progIds[9])
+                GLES30.glUseProgram(session.progIds[10])
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[5])
-                GLES30.glUniform1i(session.p9Base, 0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[0])
+                GLES30.glUniform1i(session.pfBayer, 0)
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[6])
-                GLES30.glUniform1i(session.p9Quarter, 1)
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[8])
-                GLES30.glUniform1i(session.p9Eighth, 2)
-                GLES30.glUniform1f(session.p9HalGain, spHalAmt * 0.95f)
-                GLES30.glUniform1f(session.p9GlimGain, spGlimAmt * 0.62f)
-                GLES30.glUniform1f(session.p9MistGain, spMistAmt * 0.50f)
-                GLES30.glUniform1f(session.p9MistLift, spMistAmt * 0.032f)
-                GLES30.glUniform1f(session.p9GrainIntensity, spGrainAmt)
-                GLES30.glUniform1f(session.p9GrainSat, spGrainSat)
-                GLES30.glUniform1i(session.p9GrainCell, spGrainCell)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, session.lutTexId[0])
+                GLES30.glUniform1i(session.pfLut3d, 1)
+                GLES30.glUniform2i(session.pfSize, w, h)
+                GLES30.glUniform1i(session.pfCfa, cfa)
+                GLES30.glUniform4f(session.pfBlack, bl[0], bl[1], bl[2], bl[3])
+                GLES30.glUniform4f(session.pfInvSpan, invSpan0, invSpan1, invSpan2, invSpan3)
+                GLES30.glUniform3f(session.pfWb, wb[0], wb[1], wb[2])
+                GLES30.glUniformMatrix3fv(session.pfCamTo709, 1, false, mCol, 0)
+                GLES30.glUniform1f(session.pfPostRawGain, postRawGain)
+                GLES30.glUniform1f(session.pfSharpenAmt, sharpenAmt)
+                GLES30.glUniform1i(session.pfToneMode, toneId)
+                GLES30.glUniform1i(session.pfUseLut, if (useLut) 1 else 0)
+                GLES30.glUniform1f(session.pfLutMix, lutMix)
+                if (useLut && effectiveLut != null) {
+                    GLES30.glUniform1f(session.pfLutSize, effectiveLut.size.toFloat())
+                    GLES30.glUniform3f(session.pfLutMin, effectiveLut.domainMin[0], effectiveLut.domainMin[1], effectiveLut.domainMin[2])
+                    GLES30.glUniform3f(session.pfLutMax, effectiveLut.domainMax[0], effectiveLut.domainMax[1], effectiveLut.domainMax[2])
+                } else {
+                    GLES30.glUniform1f(session.pfLutSize, 1f)
+                    GLES30.glUniform3f(session.pfLutMin, 0f, 0f, 0f)
+                    GLES30.glUniform3f(session.pfLutMax, 1f, 1f, 1f)
+                }
+                GLES30.glUniform1f(session.pfContrastGain, cGain)
+                GLES30.glUniform1f(session.pfSatGain, sGain)
+                GLES30.glUniform1i(session.pfSpektraLookId, spLookId)
+                GLES30.glUniform1f(session.pfSpektraLookStrength, spLookAmt)
+                GLES30.glUniform1i(session.pfSpektraApplyGrain, if (spektraOnGpu) 1 else 0)
+                GLES30.glUniform1f(session.pfGrainIntensity, spGrainAmt)
+                GLES30.glUniform1f(session.pfGrainSat, spGrainSat)
+                GLES30.glUniform1i(session.pfGrainCell, spGrainCell)
                 drawQuad()
-                finalFbo = session.fboIds[9]
+            } else {
+                if (!session.ensureMultiPassTargets(w, h)) return null
+                val hw = session.cachedHw
+                val hh = session.cachedHh
+
+                // Pass 0: Hamilton-Adams Green
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[0])
+                GLES30.glViewport(0, 0, w, h)
+                GLES30.glUseProgram(session.progIds[0])
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[0])
+                GLES30.glUniform1i(session.p0Bayer, 0)
+                GLES30.glUniform2i(session.p0Size, w, h)
+                GLES30.glUniform1i(session.p0Cfa, cfa)
+                GLES30.glUniform4f(session.p0Black, bl[0], bl[1], bl[2], bl[3])
+                GLES30.glUniform4f(session.p0InvSpan, invSpan0, invSpan1, invSpan2, invSpan3)
+                drawQuad()
+
+                // Pass 1: Color-difference demosaic -> linear YCbCr
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[1])
+                GLES30.glViewport(0, 0, w, h)
+                GLES30.glUseProgram(session.progIds[1])
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[1])
+                GLES30.glUniform1i(session.p1Rg, 0)
+                GLES30.glUniform2i(session.p1Size, w, h)
+                GLES30.glUniform1i(session.p1Cfa, cfa)
+                GLES30.glUniform3f(session.p1Wb, wb[0], wb[1], wb[2])
+                GLES30.glUniformMatrix3fv(session.p1CamTo709, 1, false, mCol, 0)
+                GLES30.glUniform1f(session.p1PostRawGain, postRawGain)
+                drawQuad()
+
+                var chromaOutTex = session.texIds[2]
+                if (chromaOn) {
+                    // Pass 2: Half-res 5-tap cross Chroma Median
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[2])
+                    GLES30.glViewport(0, 0, hw, hh)
+                    GLES30.glUseProgram(session.progIds[2])
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[2])
+                    GLES30.glUniform1i(session.p2Ycc, 0)
+                    GLES30.glUniform2i(session.p2FullSize, w, h)
+                    drawQuad()
+
+                    // Pass 3: Single-pass step=2 for normal NR; dual-scale step=1/3 only for heavy low-light NR
+                    val twoPassChroma = chromaAmt > 0.65f
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[3])
+                    GLES30.glViewport(0, 0, hw, hh)
+                    GLES30.glUseProgram(session.progIds[3])
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[3])
+                    GLES30.glUniform1i(session.p3HalfYcc, 0)
+                    GLES30.glUniform2i(session.p3HalfSize, hw, hh)
+                    GLES30.glUniform1i(session.p3Step, if (twoPassChroma) 1 else 2)
+                    GLES30.glUniform1f(session.p3Strength, chromaAmt)
+                    drawQuad()
+
+                    if (twoPassChroma) {
+                        // Pass 4: Second-scale Chroma NR (step 3) -> ping-pong back into fboIds[2] (texIds[3])
+                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[2])
+                        GLES30.glViewport(0, 0, hw, hh)
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[4])
+                        GLES30.glUniform1i(session.p3Step, 3)
+                        drawQuad()
+                        chromaOutTex = session.texIds[3]
+                    } else {
+                        chromaOutTex = session.texIds[4]
+                    }
+                }
+
+                // Only compile/allocate optical passes when active; if optical shader fails, leave Spektra to CPU without double-applying look
+                opticalReady = needOptical && session.ensureSpektraPrograms() && session.ensureSpektraTargets(w, h)
+                spektraOnGpu = spektraOn && (!needOptical || opticalReady)
+                val spLookId = if (spektraOnGpu) settings.spektraFilmLook.id else 0
+                val spLookAmt = if (spektraOnGpu && spLookId > 0) settings.spektraLookStrength.coerceIn(0f, 1f) else 0f
+
+                // Pass 5: Final composite -> RGBA8 (fboIds[4] / texIds[5])
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[4])
+                GLES30.glViewport(0, 0, w, h)
+                GLES30.glUseProgram(session.progIds[4])
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[2])
+                GLES30.glUniform1i(session.p4Ycc, 0)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, chromaOutTex)
+                GLES30.glUniform1i(session.p4HalfChroma, 1)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, session.lutTexId[0])
+                GLES30.glUniform1i(session.p4Lut3d, 2)
+                if (useLut && effectiveLut != null) {
+                    GLES30.glUniform1f(session.p4LutSize, effectiveLut.size.toFloat())
+                    GLES30.glUniform3f(session.p4LutMin, effectiveLut.domainMin[0], effectiveLut.domainMin[1], effectiveLut.domainMin[2])
+                    GLES30.glUniform3f(session.p4LutMax, effectiveLut.domainMax[0], effectiveLut.domainMax[1], effectiveLut.domainMax[2])
+                } else {
+                    GLES30.glUniform1f(session.p4LutSize, 1f)
+                    GLES30.glUniform3f(session.p4LutMin, 0f, 0f, 0f)
+                    GLES30.glUniform3f(session.p4LutMax, 1f, 1f, 1f)
+                }
+
+                GLES30.glUniform2i(session.p4Size, w, h)
+                GLES30.glUniform2i(session.p4HalfSize, hw, hh)
+                GLES30.glUniform1f(session.p4InvShot, 1f / effShot)
+                GLES30.glUniform1f(session.p4EffShot, effShot)
+                GLES30.glUniform1f(session.p4VstAlpha, vstAlpha)
+                GLES30.glUniform1f(session.p4LumaNr, lumaNr)
+                GLES30.glUniform1i(session.p4ChromaEnabled, if (chromaOn) 1 else 0)
+                GLES30.glUniform1f(session.p4SharpenAmt, sharpenAmt)
+                GLES30.glUniform1i(session.p4ToneMode, toneId)
+                GLES30.glUniform1i(session.p4UseLut, if (useLut) 1 else 0)
+                GLES30.glUniform1f(session.p4LutMix, lutMix)
+                GLES30.glUniform1f(session.p4ContrastGain, cGain)
+                GLES30.glUniform1f(session.p4SatGain, sGain)
+                GLES30.glUniform1i(session.p4SpektraLookId, spLookId)
+                GLES30.glUniform1f(session.p4SpektraLookStrength, spLookAmt)
+                GLES30.glUniform1i(session.p4SpektraApplyGrain, if (spektraOnGpu && !needOptical) 1 else 0)
+                GLES30.glUniform1f(session.p4GrainIntensity, spGrainAmt)
+                GLES30.glUniform1f(session.p4GrainSat, spGrainSat)
+                GLES30.glUniform1i(session.p4GrainCell, spGrainCell)
+                drawQuad()
+
+                if (opticalReady) {
+                    val qw = session.cachedQw
+                    val qh = session.cachedQh
+                    val mw = session.cachedMw
+                    val mh = session.cachedMh
+
+                    if (needHal || needGlim) {
+                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[5])
+                        GLES30.glViewport(0, 0, qw, qh)
+                        GLES30.glUseProgram(session.progIds[5])
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[5])
+                        GLES30.glUniform1i(session.p5Base, 0)
+                        GLES30.glUniform1i(session.p5NeedHal, if (needHal) 1 else 0)
+                        GLES30.glUniform1i(session.p5NeedGlim, if (needGlim) 1 else 0)
+                        drawQuad()
+
+                        val gStepX = (minOf(qw, qh) * 0.0065f).coerceIn(1f, 8f) / qw
+                        val gStepY = (minOf(qw, qh) * 0.0065f).coerceIn(1f, 8f) / qh
+                        val hStepX = (minOf(qw, qh) * 0.0055f * spHalScale).coerceIn(1f, 12f) / qw
+                        val hStepY = (minOf(qw, qh) * 0.0055f * spHalScale).coerceIn(1f, 12f) / qh
+                        GLES30.glUseProgram(session.progIds[6])
+                        GLES30.glUniform1i(session.p6Tex, 0)
+                        repeat(2) {
+                            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[6])
+                            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[6])
+                            GLES30.glUniform2f(session.p6DirGlim, gStepX, 0f)
+                            GLES30.glUniform2f(session.p6DirHal, hStepX, 0f)
+                            drawQuad()
+
+                            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[5])
+                            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[7])
+                            GLES30.glUniform2f(session.p6DirGlim, 0f, gStepY)
+                            GLES30.glUniform2f(session.p6DirHal, 0f, hStepY)
+                            drawQuad()
+                        }
+                    }
+
+                    if (needMist) {
+                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[7])
+                        GLES30.glViewport(0, 0, mw, mh)
+                        GLES30.glUseProgram(session.progIds[7])
+                        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[5])
+                        GLES30.glUniform1i(session.p7Base, 0)
+                        drawQuad()
+
+                        val mStepX = (minOf(mw, mh) * 0.015f).coerceIn(1f, 10f) / mw
+                        val mStepY = (minOf(mw, mh) * 0.015f).coerceIn(1f, 10f) / mh
+                        GLES30.glUseProgram(session.progIds[8])
+                        GLES30.glUniform1i(session.p8Tex, 0)
+                        repeat(2) {
+                            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[8])
+                            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[8])
+                            GLES30.glUniform2f(session.p8Dir, mStepX, 0f)
+                            drawQuad()
+
+                            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[7])
+                            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[9])
+                            GLES30.glUniform2f(session.p8Dir, 0f, mStepY)
+                            drawQuad()
+                        }
+                    }
+
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboIds[9])
+                    GLES30.glViewport(0, 0, w, h)
+                    GLES30.glUseProgram(session.progIds[9])
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[5])
+                    GLES30.glUniform1i(session.p9Base, 0)
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[6])
+                    GLES30.glUniform1i(session.p9Quarter, 1)
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, session.texIds[8])
+                    GLES30.glUniform1i(session.p9Eighth, 2)
+                    GLES30.glUniform1f(session.p9HalGain, spHalAmt * 0.95f)
+                    GLES30.glUniform1f(session.p9GlimGain, spGlimAmt * 0.62f)
+                    GLES30.glUniform1f(session.p9MistGain, spMistAmt * 0.50f)
+                    GLES30.glUniform1f(session.p9MistLift, spMistAmt * 0.032f)
+                    GLES30.glUniform1f(session.p9GrainIntensity, spGrainAmt)
+                    GLES30.glUniform1f(session.p9GrainSat, spGrainSat)
+                    GLES30.glUniform1i(session.p9GrainCell, spGrainCell)
+                    drawQuad()
+                    finalFbo = session.fboIds[9]
+                }
             }
 
             val tDraw = System.nanoTime()
@@ -1594,13 +1895,19 @@ void main() {
             }
             bmp.copyPixelsFromBuffer(outBuf)
             val tCopy = System.nanoTime()
+            val ctxMs = (tCtx - tStart) / 1_000_000L
+            val upMs = (tUpload - tCtx) / 1_000_000L
+            val drawMs = (tDraw - tUpload) / 1_000_000L
+            val readMs = (tRead - tDraw) / 1_000_000L
+            val copyMs = (tCopy - tRead) / 1_000_000L
             lastAppliedSpektra = spektraOnGpu
+            lastRenderPath = if (useFastSinglePass) "GPU-1P" else "GPU"
+            lastTimingSummary = "up ${upMs}/d ${drawMs}/r ${readMs}/c ${copyMs}"
 
             Log.i(
                 TAG,
-                "render ${w}x${h} ctx=${(tCtx - tStart) / 1_000_000L}ms up=${(tUpload - tCtx) / 1_000_000L}ms " +
-                    "draw=${(tDraw - tUpload) / 1_000_000L}ms read=${(tRead - tDraw) / 1_000_000L}ms " +
-                    "copy=${(tCopy - tRead) / 1_000_000L}ms total=${(tCopy - tStart) / 1_000_000L}ms " +
+                "render ${w}x${h} path=$lastRenderPath ctx=${ctxMs}ms up=${upMs}ms " +
+                    "draw=${drawMs}ms read=${readMs}ms copy=${copyMs}ms total=${(tCopy - tStart) / 1_000_000L}ms " +
                     "chroma=$chromaOn lumaNr=${"%.2f".format(lumaNr)} lut=$useLut spektra=$spektraOnGpu/$opticalReady retry=$isRetry",
             )
             bmp
