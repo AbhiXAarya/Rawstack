@@ -79,6 +79,23 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Ensure bundled ONNX models exist
+        run: |
+          mkdir -p app/src/main/assets
+          DA3_PATH="app/src/main/assets/depth_anything_v3_small_fp16.onnx"
+          MODNET_PATH="app/src/main/assets/modnet_portrait_matting_fp16.onnx"
+          if [ ! -s "${DA3_PATH}" ] || [ "$(wc -c < "${DA3_PATH}")" -lt 10000000 ]; then
+            echo "Downloading DA3-SMALL FP16 ONNX model..."
+            curl -fSL --retry 3 --retry-delay 2 -o "${DA3_PATH}" \
+              "https://huggingface.co/en970/depth-anything-v3-small-onnx/resolve/main/onnx/model_fp16.onnx"
+          fi
+          if [ ! -s "${MODNET_PATH}" ] || [ "$(wc -c < "${MODNET_PATH}")" -lt 5000000 ]; then
+            echo "Downloading MODNet FP16 ONNX model..."
+            curl -fSL --retry 3 --retry-delay 2 -o "${MODNET_PATH}" \
+              "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model_fp16.onnx"
+          fi
+          ls -lh app/src/main/assets/
+
       - name: Run RAW/LJ92/DNG/DCP/CUBE unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
