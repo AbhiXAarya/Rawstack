@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
                 val settings by viewModel.settings.collectAsStateWithLifecycle()
                 val telemetry by viewModel.cameraTelemetry.collectAsStateWithLifecycle()
+                val videoTelemetry by viewModel.videoTelemetry.collectAsStateWithLifecycle()
                 val liveHistogram by viewModel.liveHistogram.collectAsStateWithLifecycle()
                 val studioState by viewModel.studioState.collectAsStateWithLifecycle()
                 val deviceCaps by viewModel.deviceCapabilities.collectAsStateWithLifecycle()
@@ -85,6 +86,21 @@ class MainActivity : ComponentActivity() {
                 ) { granted ->
                     hasCameraPermission = granted
                     if (granted) viewModel.refreshDeviceCapabilities()
+                }
+
+                var hasAudioPermission by remember {
+                    mutableStateOf(
+                        ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED,
+                    )
+                }
+
+                val audioPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission(),
+                ) { granted ->
+                    hasAudioPermission = granted
                 }
 
                 // Zero-permission SAF pickers for Adobe .dcp camera profiles and .cube 3D LUTs
@@ -192,6 +208,17 @@ class MainActivity : ComponentActivity() {
                         onUpdateSpektraHalation = { i, sc -> viewModel.updateSpektraHalation(i, sc) },
                         onUpdateSpektraBloom = { g, m -> viewModel.updateSpektraBloom(g, m) },
                         onResetSpektra = { viewModel.resetSpektra() },
+                        videoController = viewModel.videoController,
+                        videoTelemetry = videoTelemetry,
+                        hasAudioPermission = hasAudioPermission,
+                        onRequestAudioPermission = { audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        onSelectVideoResolution = { viewModel.setVideoResolution(it) },
+                        onSelectVideoFps = { viewModel.setVideoFps(it) },
+                        onSelectVideoBitrate = { viewModel.setVideoBitrate(it) },
+                        onToggleVideoLogMode = { viewModel.setVideoLogMode(it) },
+                        onSelectVideoColorProfile = { viewModel.setVideoColorProfile(it) },
+                        onStartVideoRecording = { viewModel.startVideoRecording(hasAudioPermission) },
+                        onStopVideoRecording = { viewModel.stopVideoRecording() },
                     )
 
                     AppScreen.STUDIO -> PreviewStudioScreen(

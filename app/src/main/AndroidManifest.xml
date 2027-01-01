@@ -2,8 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Camera2 RAW capture permissions -->
+    <!-- Camera2 RAW capture & video permissions -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Optional one-tap download of RawNIND model_bayer.onnx (~31.1 MB) for Night mode -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Legacy storage write strictly capped to API 28 for DCIM export; API 29+ uses zero-permission MediaStore -->

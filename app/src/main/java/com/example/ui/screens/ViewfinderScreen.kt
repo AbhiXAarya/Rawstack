@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.view.TextureView
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -23,12 +24,14 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -89,6 +92,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -115,6 +120,10 @@ import com.example.data.GridOverlayMode
 import com.example.data.SensorSettings
 import com.example.data.SpektraFilmLook
 import com.example.data.ToneMapperMode
+import com.example.data.VideoBitrate
+import com.example.data.VideoColorProfile
+import com.example.data.VideoFps
+import com.example.data.VideoResolution
 import com.example.gl.BokehGlSurfaceView
 import com.example.gl.BokehRenderParams
 import com.example.gl.BokehRenderer
@@ -123,6 +132,10 @@ import com.example.gl.LiveRawGlSurfaceView
 import com.example.gl.LiveRawPreviewParams
 import com.example.portrait.PortraitProcessor
 import com.example.raw.SpektraEffectsProcessor
+import com.example.video.Camera2VideoController
+import com.example.video.LogTonemapBuilder
+import com.example.video.VideoState
+import com.example.video.VideoTelemetry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -212,6 +225,17 @@ fun ViewfinderScreen(
     onUpdateSpektraHalation: (intensity: Float, scatterScale: Float) -> Unit,
     onUpdateSpektraBloom: (glimmerglass: Float, mist: Float) -> Unit,
     onResetSpektra: () -> Unit,
+    videoController: Camera2VideoController,
+    videoTelemetry: VideoTelemetry,
+    hasAudioPermission: Boolean,
+    onRequestAudioPermission: () -> Unit,
+    onSelectVideoResolution: (VideoResolution) -> Unit,
+    onSelectVideoFps: (VideoFps) -> Unit,
+    onSelectVideoBitrate: (VideoBitrate) -> Unit,
+    onToggleVideoLogMode: (Boolean) -> Unit,
+    onSelectVideoColorProfile: (VideoColorProfile) -> Unit,
+    onStartVideoRecording: () -> Unit,
+    onStopVideoRecording: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -221,9 +245,14 @@ fun ViewfinderScreen(
     var viewfinderSize by remember { mutableStateOf(IntSize(1, 1)) }
     var activePanel by remember { mutableStateOf(CameraTopPanel.NONE) }
     var zoomExpanded by remember { mutableStateOf(false) }
+    var videoZoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var audioPrompted by remember { mutableStateOf(false) }
+    var videoFormatPickerOpen by remember { mutableStateOf(false) }
 
     val isPortrait = settings.captureMode == CaptureMode.PORTRAIT
-    val useRawGpuPreview = settings.gpuPreviewEnabled && !isPortrait
+    val isVideo = settings.captureMode == CaptureMode.VIDEO
+    val isRecordingVideo = isVideo && videoTelemetry.state == VideoState.RECORDING
+    val useRawGpuPreview = settings.gpuPreviewEnabled && !isPortrait && !isVideo
 
     // Photo mode pro interactive states
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
@@ -249,10 +278,12 @@ fun ViewfinderScreen(
 
     fun triggerCaptureNow() {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        scope.launch {
-            shutterFlashAlpha = 0.72f
-            delay(85)
-            shutterFlashAlpha = 0f
+        if (settings.captureMode != CaptureMode.VIDEO) {
+            scope.launch {
+                shutterFlashAlpha = 0.72f
+                delay(85)
+                shutterFlashAlpha = 0f
+            }
         }
         when (settings.captureMode) {
             CaptureMode.PHOTO -> onShutterPhoto(canHardwareCapture)
@@ -264,10 +295,18 @@ fun ViewfinderScreen(
                 }.getOrNull()
                 onShutterPortrait(canHardwareCapture, snap)
             }
+            CaptureMode.VIDEO -> {
+                if (isRecordingVideo) onStopVideoRecording() else onStartVideoRecording()
+            }
         }
     }
 
     fun startShutterSequence() {
+        if (isVideo) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (isRecordingVideo) onStopVideoRecording() else onStartVideoRecording()
+            return
+        }
         if (shutterBusy) return
         if (countdownSeconds > 0) {
             countdownSeconds = 0
@@ -297,9 +336,9 @@ fun ViewfinderScreen(
         }
     }
 
-    // Sample native Android TextureView when GPU RAW preview is OFF so live histogram always works
-    LaunchedEffect(settings.histogramEnabled, settings.gpuPreviewEnabled, hasCameraPermission) {
-        if (!settings.histogramEnabled || settings.gpuPreviewEnabled || !hasCameraPermission) {
+    // Sample native Android TextureView when GPU RAW preview is OFF so live histogram always works (skipped in Video mode)
+    LaunchedEffect(settings.histogramEnabled, settings.gpuPreviewEnabled, hasCameraPermission, isVideo) {
+        if (!settings.histogramEnabled || settings.gpuPreviewEnabled || !hasCameraPermission || isVideo) {
             fallbackHistogram = null
             return@LaunchedEffect
         }
@@ -324,6 +363,17 @@ fun ViewfinderScreen(
     }
 
     LaunchedEffect(settings.captureMode) {
+        if (settings.captureMode == CaptureMode.VIDEO) {
+            activePanel = CameraTopPanel.NONE
+            zoomExpanded = false
+            if (!hasAudioPermission && !audioPrompted) {
+                audioPrompted = true
+                onRequestAudioPermission()
+            }
+        } else {
+            videoZoomRatio = 1.0f
+            videoFormatPickerOpen = false
+        }
         if (settings.captureMode != CaptureMode.BURST && activePanel == CameraTopPanel.HDR) {
             activePanel = CameraTopPanel.NONE
         }
@@ -427,6 +477,7 @@ fun ViewfinderScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
+                    videoController.closeCamera()
                     cameraController.closeCamera()
                 }
                 Lifecycle.Event.ON_RESUME -> {
@@ -439,11 +490,12 @@ fun ViewfinderScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             onBindLiveRawRenderer(null)
+            videoController.closeCamera()
             cameraController.closeCamera()
         }
     }
 
-    LaunchedEffect(hasCameraPermission, textureRef, resumeTick) {
+    LaunchedEffect(hasCameraPermission, textureRef, resumeTick, isVideo, hasAudioPermission) {
         val st = textureRef ?: return@LaunchedEffect
         val released = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
             runCatching { st.isReleased }.getOrDefault(false)
@@ -451,11 +503,19 @@ fun ViewfinderScreen(
             textureRef = null
             return@LaunchedEffect
         }
-        val curStatus = cameraController.telemetry.value.status
-        if (hasCameraPermission &&
-            (curStatus == CameraStatus.IDLE || curStatus == CameraStatus.ERROR)
-        ) {
-            cameraController.openCamera(st, settings)
+        if (!hasCameraPermission) return@LaunchedEffect
+        if (isVideo) {
+            cameraController.closeCamera()
+            val vState = videoController.telemetry.value.state
+            if (vState == VideoState.IDLE || vState == VideoState.ERROR) {
+                videoController.openVideoCamera(st, settings, hasAudioPermission)
+            }
+        } else {
+            videoController.closeCamera()
+            val curStatus = cameraController.telemetry.value.status
+            if (curStatus == CameraStatus.IDLE || curStatus == CameraStatus.ERROR) {
+                cameraController.openCamera(st, settings)
+            }
         }
     }
 
@@ -535,7 +595,7 @@ fun ViewfinderScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // 1. Pitch-black Top Bar: Tools (Photo) / HDR (Burst) + Natural/Vibrant (Photo) + LUT + NR + GPU + Tonemap
+        // 1. Pitch-black Top Bar: Tools/HDR/LUT/NR/GPU/Tonemap (Photo/Burst/Portrait) or Hardware Video Specs (Video)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -545,110 +605,157 @@ fun ViewfinderScreen(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val anyNrActive = settings.nightModeEnabled ||
-                settings.temporalDenoiseEnabled ||
-                settings.chromaDenoiseEnabled ||
-                settings.luminanceDenoiseEnabled
-            val anyPhotoToolActive = settings.histogramEnabled ||
-                settings.zebraClippingEnabled ||
-                settings.focusPeakingEnabled ||
-                settings.horizonLevelEnabled ||
-                settings.gridOverlayMode != GridOverlayMode.NONE ||
-                settings.selfTimerSeconds > 0 ||
-                !settings.autoFocusEnabled ||
-                splitCompareActive
-
-            if (settings.captureMode == CaptureMode.BURST) {
-                TopBarOptionButton(
-                    icon = Icons.Outlined.HdrStrong,
-                    label = stringResource(R.string.top_hdr),
-                    active = activePanel == CameraTopPanel.HDR,
-                    testTag = "top_option_hdr",
-                    onClick = {
-                        activePanel = if (activePanel == CameraTopPanel.HDR) CameraTopPanel.NONE else CameraTopPanel.HDR
-                    },
-                )
+            if (isVideo) {
+                val isLogC3 = settings.videoColorProfile == VideoColorProfile.LOGC3_AWG3
+                val isFlatLog = settings.videoColorProfile == VideoColorProfile.FLAT_LOG
+                val isRec709 = settings.videoColorProfile == VideoColorProfile.REC709
+                val codecLabel = if (videoTelemetry.isTenBitActive) "HEVC 10-BIT" else "HEVC 8-BIT"
+                val rangeLabel = when {
+                    isLogC3 -> "AWG3 · LOGC3"
+                    isFlatLog -> "LOG · ISP OFF"
+                    isRec709 -> "REC.709 · SDR"
+                    videoTelemetry.isHlg10Supported -> "HLG10 BT.2020"
+                    else -> "SDR BT.709"
+                }
+                val logC3Cyan = Color(0xFF64D2FF)
+                val rec709Light = Color(0xFFE5E5EA)
+                val rangeAccent = when {
+                    isLogC3 -> logC3Cyan
+                    isRec709 -> rec709Light
+                    else -> CameraYellow
+                }
+                listOf(
+                    Triple(codecLabel, videoTelemetry.isTenBitActive, if (isLogC3) logC3Cyan else CameraYellow),
+                    Triple(rangeLabel, isLogC3 || isFlatLog || isRec709 || videoTelemetry.isHlg10Supported, rangeAccent),
+                    Triple("${videoTelemetry.actualWidth}×${videoTelemetry.actualHeight}", settings.videoResolution == VideoResolution.RES_4K, CameraYellow),
+                    Triple("${videoTelemetry.actualFps} FPS", false, CameraYellow),
+                    Triple("${videoTelemetry.actualBitrateMbps}M", false, CameraYellow),
+                ).forEach { (chipLabel, highlight, accent) ->
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (highlight) accent.copy(alpha = 0.16f) else Color(0xFF161618),
+                        border = BorderStroke(
+                            1.dp,
+                            if (highlight) accent.copy(alpha = 0.6f) else Color(0x22FFFFFF),
+                        ),
+                    ) {
+                        Text(
+                            text = chipLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = if (highlight) accent else Color(0xFFD1D1D6),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        )
+                    }
+                }
             } else {
-                TopBarOptionButton(
-                    icon = Icons.Outlined.Tune,
-                    label = stringResource(R.string.top_tools),
-                    active = activePanel == CameraTopPanel.PHOTO_TOOLS || anyPhotoToolActive,
-                    testTag = "top_option_tools",
-                    onClick = {
-                        activePanel = if (activePanel == CameraTopPanel.PHOTO_TOOLS) {
-                            CameraTopPanel.NONE
-                        } else {
-                            CameraTopPanel.PHOTO_TOOLS
-                        }
-                    },
-                )
-            }
-            if (settings.captureMode == CaptureMode.PHOTO) {
-                val colorModeActive = settings.toneMapper == ToneMapperMode.NATURAL ||
-                    settings.toneMapper == ToneMapperMode.VIBRANT
-                val topLabel = if (settings.toneMapper == ToneMapperMode.VIBRANT) {
-                    stringResource(R.string.top_vibrant)
+                val anyNrActive = settings.nightModeEnabled ||
+                    settings.temporalDenoiseEnabled ||
+                    settings.chromaDenoiseEnabled ||
+                    settings.luminanceDenoiseEnabled
+                val anyPhotoToolActive = settings.histogramEnabled ||
+                    settings.zebraClippingEnabled ||
+                    settings.focusPeakingEnabled ||
+                    settings.horizonLevelEnabled ||
+                    settings.gridOverlayMode != GridOverlayMode.NONE ||
+                    settings.selfTimerSeconds > 0 ||
+                    !settings.autoFocusEnabled ||
+                    splitCompareActive
+
+                if (settings.captureMode == CaptureMode.BURST) {
+                    TopBarOptionButton(
+                        icon = Icons.Outlined.HdrStrong,
+                        label = stringResource(R.string.top_hdr),
+                        active = activePanel == CameraTopPanel.HDR,
+                        testTag = "top_option_hdr",
+                        onClick = {
+                            activePanel = if (activePanel == CameraTopPanel.HDR) CameraTopPanel.NONE else CameraTopPanel.HDR
+                        },
+                    )
                 } else {
-                    stringResource(R.string.top_natural)
-                }
-                val topIcon = if (settings.toneMapper == ToneMapperMode.VIBRANT) {
-                    Icons.Outlined.AutoAwesome
-                } else {
-                    Icons.Outlined.Eco
-                }
-                TopBarOptionButton(
-                    icon = topIcon,
-                    label = topLabel,
-                    active = activePanel == CameraTopPanel.COLOR_SCIENCE || colorModeActive,
-                    contentDescription = stringResource(R.string.cd_toggle_natural),
-                    testTag = "top_option_natural",
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (activePanel == CameraTopPanel.COLOR_SCIENCE) {
-                            activePanel = CameraTopPanel.NONE
-                        } else {
-                            if (!colorModeActive) {
-                                onSelectToneMapper(ToneMapperMode.NATURAL)
+                    TopBarOptionButton(
+                        icon = Icons.Outlined.Tune,
+                        label = stringResource(R.string.top_tools),
+                        active = activePanel == CameraTopPanel.PHOTO_TOOLS || anyPhotoToolActive,
+                        testTag = "top_option_tools",
+                        onClick = {
+                            activePanel = if (activePanel == CameraTopPanel.PHOTO_TOOLS) {
+                                CameraTopPanel.NONE
+                            } else {
+                                CameraTopPanel.PHOTO_TOOLS
                             }
-                            activePanel = CameraTopPanel.COLOR_SCIENCE
-                        }
+                        },
+                    )
+                }
+                if (settings.captureMode == CaptureMode.PHOTO) {
+                    val colorModeActive = settings.toneMapper == ToneMapperMode.NATURAL ||
+                        settings.toneMapper == ToneMapperMode.VIBRANT
+                    val topLabel = if (settings.toneMapper == ToneMapperMode.VIBRANT) {
+                        stringResource(R.string.top_vibrant)
+                    } else {
+                        stringResource(R.string.top_natural)
+                    }
+                    val topIcon = if (settings.toneMapper == ToneMapperMode.VIBRANT) {
+                        Icons.Outlined.AutoAwesome
+                    } else {
+                        Icons.Outlined.Eco
+                    }
+                    TopBarOptionButton(
+                        icon = topIcon,
+                        label = topLabel,
+                        active = activePanel == CameraTopPanel.COLOR_SCIENCE || colorModeActive,
+                        contentDescription = stringResource(R.string.cd_toggle_natural),
+                        testTag = "top_option_natural",
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (activePanel == CameraTopPanel.COLOR_SCIENCE) {
+                                activePanel = CameraTopPanel.NONE
+                            } else {
+                                if (!colorModeActive) {
+                                    onSelectToneMapper(ToneMapperMode.NATURAL)
+                                }
+                                activePanel = CameraTopPanel.COLOR_SCIENCE
+                            }
+                        },
+                    )
+                }
+                TopBarOptionButton(
+                    icon = Icons.Outlined.Filter,
+                    label = stringResource(R.string.top_lut),
+                    active = activePanel == CameraTopPanel.LUT || settings.activeCubeLutPath.isNotBlank(),
+                    testTag = "top_option_lut",
+                    onClick = {
+                        activePanel = if (activePanel == CameraTopPanel.LUT) CameraTopPanel.NONE else CameraTopPanel.LUT
+                    },
+                )
+                TopBarOptionButton(
+                    icon = Icons.Outlined.Grain,
+                    label = stringResource(R.string.top_nr),
+                    active = activePanel == CameraTopPanel.NOISE_REDUCTION || anyNrActive,
+                    testTag = "top_option_nr",
+                    onClick = {
+                        activePanel = if (activePanel == CameraTopPanel.NOISE_REDUCTION) CameraTopPanel.NONE else CameraTopPanel.NOISE_REDUCTION
+                    },
+                )
+                TopBarOptionButton(
+                    icon = Icons.Outlined.Memory,
+                    label = stringResource(R.string.top_gpu),
+                    active = settings.gpuPreviewEnabled,
+                    testTag = "top_option_gpu",
+                    onClick = onToggleGpuPreview,
+                )
+                TopBarOptionButton(
+                    icon = Icons.Outlined.Contrast,
+                    label = settings.toneMapper.shortLabel,
+                    active = activePanel == CameraTopPanel.TONEMAP,
+                    testTag = "top_option_tonemap",
+                    onClick = {
+                        activePanel = if (activePanel == CameraTopPanel.TONEMAP) CameraTopPanel.NONE else CameraTopPanel.TONEMAP
                     },
                 )
             }
-            TopBarOptionButton(
-                icon = Icons.Outlined.Filter,
-                label = stringResource(R.string.top_lut),
-                active = activePanel == CameraTopPanel.LUT || settings.activeCubeLutPath.isNotBlank(),
-                testTag = "top_option_lut",
-                onClick = {
-                    activePanel = if (activePanel == CameraTopPanel.LUT) CameraTopPanel.NONE else CameraTopPanel.LUT
-                },
-            )
-            TopBarOptionButton(
-                icon = Icons.Outlined.Grain,
-                label = stringResource(R.string.top_nr),
-                active = activePanel == CameraTopPanel.NOISE_REDUCTION || anyNrActive,
-                testTag = "top_option_nr",
-                onClick = {
-                    activePanel = if (activePanel == CameraTopPanel.NOISE_REDUCTION) CameraTopPanel.NONE else CameraTopPanel.NOISE_REDUCTION
-                },
-            )
-            TopBarOptionButton(
-                icon = Icons.Outlined.Memory,
-                label = stringResource(R.string.top_gpu),
-                active = settings.gpuPreviewEnabled,
-                testTag = "top_option_gpu",
-                onClick = onToggleGpuPreview,
-            )
-            TopBarOptionButton(
-                icon = Icons.Outlined.Contrast,
-                label = settings.toneMapper.shortLabel,
-                active = activePanel == CameraTopPanel.TONEMAP,
-                testTag = "top_option_tonemap",
-                onClick = {
-                    activePanel = if (activePanel == CameraTopPanel.TONEMAP) CameraTopPanel.NONE else CameraTopPanel.TONEMAP
-                },
-            )
         }
 
         // 2. Central Viewfinder
@@ -658,25 +765,30 @@ fun ViewfinderScreen(
                 .weight(1f)
                 .background(Color(0xFF0A0A0C))
                 .onSizeChanged { viewfinderSize = it }
-                .pointerInput(hasCameraPermission, settings.gpuPreviewEnabled, isPortrait, activePanel, zoomExpanded) {
+                .pointerInput(hasCameraPermission, settings.gpuPreviewEnabled, isPortrait, isVideo, activePanel, zoomExpanded) {
                     detectTapGestures(
                         onTap = { pos ->
-                            if (activePanel != CameraTopPanel.NONE || zoomExpanded) {
+                            if (activePanel != CameraTopPanel.NONE || zoomExpanded || videoFormatPickerOpen) {
                                 activePanel = CameraTopPanel.NONE
                                 zoomExpanded = false
+                                videoFormatPickerOpen = false
                             } else if (hasCameraPermission) {
                                 focusTapOffset = pos
                                 val nx = (pos.x / viewfinderSize.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 val ny = (pos.y / viewfinderSize.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                cameraController.triggerFocusAt(nx, ny, lockAeAf = false)
-                                if (isPortrait) {
-                                    onSetPortraitFocusPoint(nx, ny)
+                                if (isVideo) {
+                                    videoController.triggerFocusAt(nx, ny)
+                                } else {
+                                    cameraController.triggerFocusAt(nx, ny, lockAeAf = false)
+                                    if (isPortrait) {
+                                        onSetPortraitFocusPoint(nx, ny)
+                                    }
                                 }
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         },
                         onLongPress = {
-                            if (settings.gpuPreviewEnabled) {
+                            if (settings.gpuPreviewEnabled && !isVideo) {
                                 holdingBypass = true
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
@@ -687,19 +799,25 @@ fun ViewfinderScreen(
                         },
                     )
                 }
-                .pointerInput(telemetry.liveZoomRatio) {
+                .pointerInput(telemetry.liveZoomRatio, videoZoomRatio, isVideo) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         if (abs(zoom - 1f) > 0.01f) {
-                            val nextZoom = (telemetry.liveZoomRatio * zoom).coerceIn(1.0f, 2.0f)
-                            cameraController.setZoomRatio(nextZoom)
-                        } else if (focusTapOffset != null && abs(pan.y) > 4f && activePanel == CameraTopPanel.NONE) {
+                            if (isVideo) {
+                                val nextZoom = (videoZoomRatio * zoom).coerceIn(1.0f, 4.0f)
+                                videoZoomRatio = nextZoom
+                                videoController.setZoomRatio(nextZoom)
+                            } else {
+                                val nextZoom = (telemetry.liveZoomRatio * zoom).coerceIn(1.0f, 2.0f)
+                                cameraController.setZoomRatio(nextZoom)
+                            }
+                        } else if (!isVideo && focusTapOffset != null && abs(pan.y) > 4f && activePanel == CameraTopPanel.NONE) {
                             val deltaEv = (-pan.y / 220f)
                             onSetEvBias((settings.evBias + deltaEv).coerceIn(-3f, 3f))
                         }
                     }
                 }
-                .pointerInput(activePanel, splitCompareActive, settings.gpuPreviewEnabled, isPortrait) {
-                    // Left-to-right swipe turns on GPU LUT preview & opens the LUT picker
+                .pointerInput(activePanel, splitCompareActive, settings.gpuPreviewEnabled, isPortrait, isVideo) {
+                    // Left-to-right swipe turns on GPU LUT preview & opens the LUT picker (disabled in Portrait & Video)
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startPos = down.position
@@ -717,6 +835,7 @@ fun ViewfinderScreen(
                             val dy = cur.position.y - startPos.y
                             if (!triggered &&
                                 !isPortrait &&
+                                !isVideo &&
                                 activePanel == CameraTopPanel.NONE &&
                                 !splitCompareActive &&
                                 dx > 110f &&
@@ -735,10 +854,22 @@ fun ViewfinderScreen(
                 },
         ) {
             if (hasCameraPermission) {
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .alpha(
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val previewFrameMod = if (isVideo) {
+                        val activeW = if (videoTelemetry.state == VideoState.IDLE) settings.videoResolution.width else videoTelemetry.actualWidth
+                        val activeH = if (videoTelemetry.state == VideoState.IDLE) settings.videoResolution.height else videoTelemetry.actualHeight
+                        val targetRatio = LogTonemapBuilder.computePreviewFitAspect(activeW, activeH, portraitHold = true)
+                        val availRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 0.5f
+                        if (targetRatio > availRatio) {
+                            Modifier.width(maxWidth).height(maxWidth / targetRatio).align(Alignment.Center)
+                        } else {
+                            Modifier.height(maxHeight).width(maxHeight * targetRatio).align(Alignment.Center)
+                        }
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+                    AndroidView(
+                        modifier = previewFrameMod.alpha(
                             when {
                                 // Keep TextureView faintly alive so MediaTek HAL continues pumping frames for getBitmap()
                                 isPortrait -> 0.01f
@@ -758,6 +889,7 @@ fun ViewfinderScreen(
 
                                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                                     textureRef = null
+                                    videoController.closeCamera()
                                     cameraController.closeCamera()
                                     return true
                                 }
@@ -767,6 +899,7 @@ fun ViewfinderScreen(
                         }
                     },
                 )
+                }
 
                 if (isPortrait) {
                     DisposableEffect(Unit) {
@@ -795,21 +928,25 @@ fun ViewfinderScreen(
                 }
             }
 
-            // Framing Grid, Horizon Level & Sensor-Crop Mask
+            // Framing Grid, Horizon Level & Sensor-Crop Mask (clean 16:9 framing in Video mode)
             CompositionGridOverlay(mode = settings.gridOverlayMode)
             HorizonLevelOverlay(enabled = settings.horizonLevelEnabled)
-            AspectRatioCropMask(aspectRatio = settings.aspectRatio)
+            if (!isVideo) {
+                AspectRatioCropMask(aspectRatio = settings.aspectRatio)
+            }
 
             // Tap-to-focus Reticle
             focusTapOffset?.let { tap ->
                 FocusReticleOverlay(
                     tapOffsetPx = tap,
                     evBias = settings.evBias,
-                    afAeLocked = telemetry.afAeLocked,
+                    afAeLocked = !isVideo && telemetry.afAeLocked,
                     onToggleLock = {
-                        val nextLock = !telemetry.afAeLocked
-                        cameraController.setAfAeLocked(nextLock)
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (!isVideo) {
+                            val nextLock = !telemetry.afAeLocked
+                            cameraController.setAfAeLocked(nextLock)
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
                     },
                 )
             }
@@ -825,16 +962,27 @@ fun ViewfinderScreen(
                     verticalAlignment = Alignment.Top,
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val isLogC3Badge = isVideo && settings.videoColorProfile == VideoColorProfile.LOGC3_AWG3
+                        val isRec709Badge = isVideo && settings.videoColorProfile == VideoColorProfile.REC709
+                        val badgeAccent = when {
+                            isLogC3Badge -> Color(0xFF64D2FF)
+                            isRec709Badge -> Color(0xFFE5E5EA)
+                            else -> CameraYellow
+                        }
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = Color(0x88000000),
                             border = BorderStroke(
                                 1.dp,
-                                if (settings.gpuPreviewEnabled) CameraYellow.copy(alpha = 0.55f) else Color(0x28FFFFFF),
+                                if (isVideo || settings.gpuPreviewEnabled) badgeAccent.copy(alpha = 0.55f) else Color(0x28FFFFFF),
                             ),
                         ) {
                             Text(
                                 text = when {
+                                    isLogC3Badge -> "LOGC3 · AWG3 ${if (videoTelemetry.isTenBitActive) "10-BIT" else "8-BIT"}"
+                                    isVideo && settings.videoColorProfile == VideoColorProfile.FLAT_LOG -> "LOG · ISP BYPASS"
+                                    isRec709Badge -> "REC.709 · SDR"
+                                    isVideo -> "VIDEO · ${videoTelemetry.activeProfileBadge}"
                                     isPortrait -> "PORTRAIT · ${formatAperture(portraitApertureFStop)}"
                                     holdingBypass -> "ORIGINAL REC.709"
                                     settings.gpuPreviewEnabled -> "RAW → REC.709"
@@ -844,11 +992,11 @@ fun ViewfinderScreen(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 ),
-                                color = if (isPortrait || settings.gpuPreviewEnabled || holdingBypass) CameraYellow else Color(0xFFD1D1D6),
+                                color = if (isVideo || isPortrait || settings.gpuPreviewEnabled || holdingBypass) badgeAccent else Color(0xFFD1D1D6),
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
-                        if (settings.nightModeEnabled) {
+                        if (!isVideo && settings.nightModeEnabled) {
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = CameraYellow.copy(alpha = 0.20f),
@@ -866,7 +1014,7 @@ fun ViewfinderScreen(
                                 )
                             }
                         }
-                        if (settings.histogramEnabled) {
+                        if (!isVideo && settings.histogramEnabled) {
                             LiveHistogramWidget(
                                 data = if (settings.gpuPreviewEnabled) liveHistogram else fallbackHistogram,
                             )
@@ -877,7 +1025,10 @@ fun ViewfinderScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (settings.captureMode == CaptureMode.PHOTO && settings.selfTimerSeconds > 0) {
+                        if (isRecordingVideo) {
+                            VideoRecordingTimerPill(elapsedMs = videoTelemetry.recordingElapsedMs)
+                        }
+                        if (!isVideo && settings.captureMode == CaptureMode.PHOTO && settings.selfTimerSeconds > 0) {
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = CameraYellow.copy(alpha = 0.22f),
@@ -891,25 +1042,27 @@ fun ViewfinderScreen(
                                 )
                             }
                         }
-                        Surface(
-                            onClick = {
-                                val values = AspectRatioOption.entries
-                                val nextIdx = (values.indexOf(settings.aspectRatio) + 1) % values.size
-                                onSelectAspectRatio(values[nextIdx])
-                            },
-                            shape = RoundedCornerShape(50),
-                            color = Color(0x88000000),
-                            border = BorderStroke(1.dp, Color(0x33FFFFFF)),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("aspect_ratio_button"),
-                        ) {
-                            Text(
-                                text = settings.aspectRatio.label,
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-                                color = CameraYellow,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            )
+                        if (!isVideo) {
+                            Surface(
+                                onClick = {
+                                    val values = AspectRatioOption.entries
+                                    val nextIdx = (values.indexOf(settings.aspectRatio) + 1) % values.size
+                                    onSelectAspectRatio(values[nextIdx])
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = Color(0x88000000),
+                                border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("aspect_ratio_button"),
+                            ) {
+                                Text(
+                                    text = settings.aspectRatio.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                    color = CameraYellow,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1039,6 +1192,7 @@ fun ViewfinderScreen(
                                         CaptureMode.PHOTO -> onShutterPhoto(false)
                                         CaptureMode.BURST -> onShutterBurst(false)
                                         CaptureMode.PORTRAIT -> triggerCaptureNow()
+                                        CaptureMode.VIDEO -> onRequestPermission()
                                     }
                                 },
                                 border = BorderStroke(1.dp, Color(0x55FFFFFF)),
@@ -1052,6 +1206,7 @@ fun ViewfinderScreen(
                                         CaptureMode.PHOTO -> "Test Photo (${settings.photoExportFormat.label})"
                                         CaptureMode.BURST -> "Test ${settings.frameCount}F HDR Burst"
                                         CaptureMode.PORTRAIT -> "Test Portrait (${formatAperture(portraitApertureFStop)})"
+                                        CaptureMode.VIDEO -> "Grant Camera for Video"
                                     },
                                 )
                             }
@@ -1065,7 +1220,7 @@ fun ViewfinderScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 48.dp, start = 16.dp, end = 16.dp),
+                        .padding(top = if (isRecordingVideo) 56.dp else 48.dp, start = 16.dp, end = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (isProcessing) {
@@ -1204,8 +1359,26 @@ fun ViewfinderScreen(
                 }
             }
 
+            // Video Cinema & Open Gate Format Picker Drawer
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isVideo && videoFormatPickerOpen && !isRecordingVideo,
+                enter = fadeIn() + slideInVertically { it / 4 },
+                exit = fadeOut() + slideOutVertically { it / 4 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp),
+            ) {
+                VideoFormatPickerOverlay(
+                    selected = settings.videoResolution,
+                    actualWidth = if (videoTelemetry.state == VideoState.IDLE) settings.videoResolution.width else videoTelemetry.actualWidth,
+                    actualHeight = if (videoTelemetry.state == VideoState.IDLE) settings.videoResolution.height else videoTelemetry.actualHeight,
+                    onSelect = onSelectVideoResolution,
+                    onClose = { videoFormatPickerOpen = false },
+                )
+            }
+
             // Bottom Viewfinder Bar: AE/M (left) | Zoom Pill + Split Slider (center) | Settings (right)
-            if (activePanel == CameraTopPanel.NONE || activePanel == CameraTopPanel.HDR) {
+            if ((activePanel == CameraTopPanel.NONE || activePanel == CameraTopPanel.HDR) && !videoFormatPickerOpen) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1214,7 +1387,7 @@ fun ViewfinderScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (splitCompareActive && settings.gpuPreviewEnabled) {
+                    if (!isVideo && splitCompareActive && settings.gpuPreviewEnabled) {
                         Slider(
                             value = splitRatio,
                             onValueChange = { splitRatio = it.coerceIn(0.05f, 0.95f) },
@@ -1228,8 +1401,15 @@ fun ViewfinderScreen(
                     }
                     if (zoomExpanded) {
                         ZoomStepStrip(
-                            currentZoom = telemetry.liveZoomRatio,
-                            onSelectZoom = { z -> cameraController.setZoomRatio(z) },
+                            currentZoom = if (isVideo) videoZoomRatio else telemetry.liveZoomRatio,
+                            onSelectZoom = { z ->
+                                if (isVideo) {
+                                    videoZoomRatio = z
+                                    videoController.setZoomRatio(z)
+                                } else {
+                                    cameraController.setZoomRatio(z)
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -1262,7 +1442,7 @@ fun ViewfinderScreen(
                             }
                         }
 
-                        val z = telemetry.liveZoomRatio.coerceIn(1.0f, 2.0f)
+                        val z = if (isVideo) videoZoomRatio.coerceIn(1.0f, 4.0f) else telemetry.liveZoomRatio.coerceIn(1.0f, 2.0f)
                         val zLabel = if (abs(z - 1f) < 0.05f) "1x"
                         else if (abs(z - 2f) < 0.05f) "2x"
                         else "${"%.1f".format(z)}x"
@@ -1310,7 +1490,7 @@ fun ViewfinderScreen(
             }
         }
 
-        // 2b. Persistent Live Portrait Mode Controls (Aperture f/1.4-f/16 & Bokeh Style Picker)
+        // 2b. Persistent Live Portrait or Video Mode Controls
         if (isPortrait) {
             PortraitControlsPanel(
                 apertureFStop = portraitApertureFStop,
@@ -1318,6 +1498,16 @@ fun ViewfinderScreen(
                 engineBadge = portraitEngineProvider,
                 onChangeAperture = onChangePortraitAperture,
                 onSelectBokehStyle = onSelectPortraitBokehStyle,
+            )
+        } else if (isVideo) {
+            VideoControlsPanel(
+                settings = settings,
+                telemetry = videoTelemetry,
+                formatPickerOpen = videoFormatPickerOpen && !isRecordingVideo,
+                onToggleFormatPicker = { videoFormatPickerOpen = !videoFormatPickerOpen },
+                onSelectFps = onSelectVideoFps,
+                onSelectBitrate = onSelectVideoBitrate,
+                onSelectColorProfile = onSelectVideoColorProfile,
             )
         }
 
@@ -1332,7 +1522,7 @@ fun ViewfinderScreen(
             onPreviewWhiteBalance = onPreviewWhiteBalance,
         )
 
-        // 3. Pitch-black Bottom Mode Strip (Burst, Photo, Portrait) + Shutter Deck
+        // 3. Pitch-black Bottom Mode Strip (Burst, Photo, Portrait, Video) + Shutter Deck
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1342,7 +1532,7 @@ fun ViewfinderScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 CaptureMode.entries.forEach { mode ->
                     val selected = settings.captureMode == mode
                     Box(
@@ -1351,18 +1541,23 @@ fun ViewfinderScreen(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
+                                enabled = !isRecordingVideo,
                             ) { onSelectCaptureMode(mode) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
                             .testTag("mode_tab_${mode.name.lowercase()}"),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = mode.label,
                             style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 16.sp,
+                                fontSize = 15.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             ),
-                            color = if (selected) CameraYellow else Color(0xE0FFFFFF),
+                            color = when {
+                                selected -> CameraYellow
+                                isRecordingVideo -> Color(0x55FFFFFF)
+                                else -> Color(0xE0FFFFFF)
+                            },
                         )
                     }
                 }
@@ -1379,7 +1574,7 @@ fun ViewfinderScreen(
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF1C1C1E))
                         .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(10.dp))
-                        .clickable {
+                        .clickable(enabled = !isRecordingVideo) {
                             if (hasStackedResult) onOpenStudio()
                             else onShutterPhoto(false)
                         }
@@ -1391,26 +1586,39 @@ fun ViewfinderScreen(
                             bitmap = lastThumbnail.asImageBitmap(),
                             contentDescription = stringResource(R.string.cd_studio),
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxSize().alpha(if (isRecordingVideo) 0.45f else 1f),
                         )
                     } else {
-                        Icon(Icons.Outlined.PhotoLibrary, contentDescription = stringResource(R.string.cd_studio), tint = Color(0xFF9E9EA6), modifier = Modifier.size(22.dp))
+                        Icon(
+                            Icons.Outlined.PhotoLibrary,
+                            contentDescription = stringResource(R.string.cd_studio),
+                            tint = if (isRecordingVideo) Color(0x559E9EA6) else Color(0xFF9E9EA6),
+                            modifier = Modifier.size(22.dp),
+                        )
                     }
                 }
 
                 val interactionSource = remember { MutableInteractionSource() }
                 val isPressed by interactionSource.collectIsPressedAsState()
                 val scale by animateFloatAsState(targetValue = if (isPressed) 0.92f else 1f, animationSpec = spring(), label = "shutter_scale")
+                val recInnerSize by animateDpAsState(targetValue = if (isRecordingVideo) 28.dp else 56.dp, animationSpec = spring(), label = "rec_inner_size")
+                val recInnerCorner by animateDpAsState(targetValue = if (isRecordingVideo) 6.dp else 28.dp, animationSpec = spring(), label = "rec_inner_corner")
+                val shutterCd = when {
+                    isVideo && isRecordingVideo -> stringResource(R.string.cd_stop_video)
+                    isVideo -> stringResource(R.string.cd_record_video)
+                    else -> stringResource(R.string.cd_shutter)
+                }
 
                 Box(
                     modifier = Modifier
                         .size(82.dp)
                         .scale(scale)
                         .clip(CircleShape)
+                        .semantics { contentDescription = shutterCd }
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null,
-                            enabled = !shutterBusy,
+                            enabled = if (isVideo) hasCameraPermission else !shutterBusy,
                         ) { startShutterSequence() }
                         .testTag("shutter_button"),
                     contentAlignment = Alignment.Center,
@@ -1418,9 +1626,11 @@ fun ViewfinderScreen(
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val outerStroke = 4.dp.toPx()
                         drawCircle(Color(0xFFE5E5EA), radius = size.minDimension / 2f - outerStroke / 2f, style = Stroke(outerStroke))
-                        drawCircle(CameraYellow, radius = size.minDimension / 2f - 10.dp.toPx(), style = Stroke(2.dp.toPx()))
-                        if (progressAnim > 0f) {
-                            drawArc(CameraYellow, -90f, progressAnim * 360f, false, style = Stroke(outerStroke + 1.dp.toPx(), cap = StrokeCap.Round))
+                        if (!isVideo) {
+                            drawCircle(CameraYellow, radius = size.minDimension / 2f - 10.dp.toPx(), style = Stroke(2.dp.toPx()))
+                            if (progressAnim > 0f) {
+                                drawArc(CameraYellow, -90f, progressAnim * 360f, false, style = Stroke(outerStroke + 1.dp.toPx(), cap = StrokeCap.Round))
+                            }
                         }
                     }
                     when (settings.captureMode) {
@@ -1434,13 +1644,29 @@ fun ViewfinderScreen(
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp),
                             color = CameraYellow,
                         )
+                        CaptureMode.VIDEO -> Box(
+                            modifier = Modifier
+                                .size(recInnerSize)
+                                .clip(RoundedCornerShape(recInnerCorner))
+                                .background(Color(0xFFFF3B30)),
+                        )
                         CaptureMode.PHOTO -> Unit
                     }
                 }
 
+                val canSwitchLens = hasCameraPermission && !isRecordingVideo
                 Surface(
-                    onClick = { textureRef?.let { cameraController.switchLens(it, settings) } },
-                    enabled = hasCameraPermission,
+                    onClick = {
+                        textureRef?.let { st ->
+                            if (isVideo) {
+                                videoZoomRatio = 1.0f
+                                videoController.switchLens(st, settings, hasAudioPermission)
+                            } else {
+                                cameraController.switchLens(st, settings)
+                            }
+                        }
+                    },
+                    enabled = canSwitchLens,
                     shape = CircleShape,
                     color = Color(0xFF1F1F22),
                     modifier = Modifier.size(54.dp).testTag("switch_camera_button"),
@@ -1449,7 +1675,7 @@ fun ViewfinderScreen(
                         Icon(
                             Icons.Outlined.Cameraswitch,
                             contentDescription = stringResource(R.string.cd_switch_camera),
-                            tint = if (hasCameraPermission) Color.White else Color(0x66FFFFFF),
+                            tint = if (canSwitchLens) Color.White else Color(0x66FFFFFF),
                             modifier = Modifier.size(24.dp),
                         )
                     }

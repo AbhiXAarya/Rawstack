@@ -21,6 +21,57 @@ enum class CaptureMode(val label: String) {
     BURST("Burst"),
     PHOTO("Photo"),
     PORTRAIT("Portrait"),
+    VIDEO("Video"),
+}
+
+enum class VideoAspectCategory(val label: String) {
+    STANDARD("Standard 16:9"),
+    OPEN_GATE("Open Gate & Sensor"),
+    CINEMA("Cinema & Wide"),
+}
+
+enum class VideoResolution(
+    val label: String,
+    val ratioLabel: String,
+    val width: Int,
+    val height: Int,
+    val category: VideoAspectCategory,
+) {
+    RES_1080P("1080p", "16:9", 1920, 1080, VideoAspectCategory.STANDARD),
+    RES_2K_16_9("2K", "16:9", 2560, 1440, VideoAspectCategory.STANDARD),
+    RES_4K("4K", "16:9", 3840, 2160, VideoAspectCategory.STANDARD),
+    RES_4K_WIDE("4K+", "16:9", 4096, 2304, VideoAspectCategory.STANDARD),
+    RES_OPEN_GATE_4_3("OG 4:3", "4:3", 4096, 3072, VideoAspectCategory.OPEN_GATE),
+    RES_4K_4_3("4K 4:3", "4:3", 3840, 2880, VideoAspectCategory.OPEN_GATE),
+    RES_VISTAVISION("4K 3:2", "1.56:1", 4096, 2628, VideoAspectCategory.OPEN_GATE),
+    RES_SQUARE_1_1("1:1", "1:1", 3072, 3072, VideoAspectCategory.OPEN_GATE),
+    RES_UNIVISIUM_2_1("2:1", "2:1", 2560, 1280, VideoAspectCategory.CINEMA),
+    RES_WIDE_222("2.22:1", "2.22:1", 3968, 1788, VideoAspectCategory.CINEMA),
+    RES_20_9("20:9", "20:9", 3840, 1728, VideoAspectCategory.CINEMA),
+    RES_SCOPE_239("2.39:1", "2.39:1", 3968, 1664, VideoAspectCategory.CINEMA),
+    ;
+
+    val aspectRatio: Float
+        get() = width.toFloat() / height.toFloat()
+}
+
+enum class VideoFps(val label: String, val fps: Int) {
+    FPS_24("24", 24),
+    FPS_30("30", 30),
+}
+
+enum class VideoBitrate(val label: String, val bps: Int) {
+    MBPS_50("50M", 50_000_000),
+    MBPS_80("80M", 80_000_000),
+    MBPS_100("100M", 100_000_000),
+    MBPS_120("120M", 120_000_000),
+}
+
+enum class VideoColorProfile(val label: String, val badge: String) {
+    HLG10("HLG10", "10-BIT HLG10 · BT.2020"),
+    REC709("Rec.709", "REC.709 · SDR"),
+    FLAT_LOG("LOG", "FLAT LOG · BT.709"),
+    LOGC3_AWG3("LogC3", "LOGC3 · AWG3 10-BIT"),
 }
 
 enum class BokehStyle(val id: Int, val label: String) {
@@ -432,6 +483,12 @@ data class SensorSettings(
     val spektraHalationScale: Float = 1.2f,    // 0.5 .. 2.5 scatter radius multiplier
     val spektraGlimmerglass: Float = 0f,       // 0.0 .. 1.0 specular pearlescent bloom
     val spektraMist: Float = 0f,               // 0.0 .. 1.0 atmospheric highlight veil + lift
+    // Hardware 10-bit Camera2 Video Mode settings
+    val videoResolution: VideoResolution = VideoResolution.RES_4K,
+    val videoFps: VideoFps = VideoFps.FPS_30,
+    val videoBitrate: VideoBitrate = VideoBitrate.MBPS_80,
+    val videoLogMode: Boolean = false,
+    val videoColorProfile: VideoColorProfile = VideoColorProfile.HLG10,
 ) {
     val manualBlackLevels: FloatArray
         get() = floatArrayOf(

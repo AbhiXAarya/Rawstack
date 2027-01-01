@@ -24,12 +24,13 @@ class PortraitModeTest {
     }
 
     @Test
-    fun captureModesIncludePortraitAlongsidePhotoAndBurst() {
+    fun captureModesIncludePortraitAndVideoAlongsidePhotoAndBurst() {
         val modes = CaptureMode.entries
         assertTrue(modes.contains(CaptureMode.PHOTO))
         assertTrue(modes.contains(CaptureMode.BURST))
         assertTrue(modes.contains(CaptureMode.PORTRAIT))
-        assertEquals(3, modes.size)
+        assertTrue(modes.contains(CaptureMode.VIDEO))
+        assertEquals(4, modes.size)
     }
 
     @Test

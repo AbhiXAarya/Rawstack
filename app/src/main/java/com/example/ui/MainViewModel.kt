@@ -31,6 +31,12 @@ import com.example.data.SensorSettings
 import com.example.data.SensorSettingsRepository
 import com.example.data.ToneMapperMode
 import com.example.data.VendorTagType
+import com.example.data.VideoBitrate
+import com.example.data.VideoFps
+import com.example.data.VideoResolution
+import com.example.video.Camera2VideoController
+import com.example.video.LogTonemapBuilder
+import com.example.video.VideoTelemetry
 import com.example.gl.HdrRenderParams
 import com.example.gl.LiveRawGlRenderer
 import com.example.raw.DngExportResult
@@ -99,12 +105,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     val settingsRepo = SensorSettingsRepository(appContext)
     val cameraController = Camera2RawController(appContext)
+    val videoController = Camera2VideoController(appContext)
     val portraitProcessor = PortraitProcessor(appContext)
 
     val settings: StateFlow<SensorSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, SensorSettings())
 
     val cameraTelemetry: StateFlow<CameraUiTelemetry> = cameraController.telemetry
+    val videoTelemetry: StateFlow<VideoTelemetry> = videoController.telemetry
     val liveHistogram: StateFlow<LiveHistogramData?> = cameraController.liveHistogram
 
     private val _currentScreen = MutableStateFlow(AppScreen.CAMERA)
@@ -213,7 +221,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
-                cameraController.updateSettings(effective)
+                if (s.captureMode == CaptureMode.VIDEO) {
+                    val audioOk = androidx.core.content.ContextCompat.checkSelfPermission(
+                        appContext,
+                        android.Manifest.permission.RECORD_AUDIO,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    videoController.updateSettings(effective, audioOk)
+                } else {
+                    cameraController.updateSettings(effective)
+                }
                 if (!expActive) {
                     liveRawRenderer?.setLiveExposure(s.autoExposureEnabled, s.manualIso.coerceIn(50, 3200), s.manualShutterNs)
                 }
@@ -633,15 +649,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clampedIso = iso.coerceIn(50, 3200)
         lastPreviewExposure = Triple(autoEnabled, clampedIso, shutterNs)
         lastExposurePreviewMs = android.os.SystemClock.uptimeMillis()
-        liveRawRenderer?.setLiveExposure(autoEnabled, clampedIso, shutterNs)
-        cameraController.previewManualExposure(autoEnabled, clampedIso, shutterNs)
+        if (settings.value.captureMode == CaptureMode.VIDEO) {
+            videoController.previewManualExposure(autoEnabled, clampedIso, shutterNs)
+        } else {
+            liveRawRenderer?.setLiveExposure(autoEnabled, clampedIso, shutterNs)
+            cameraController.previewManualExposure(autoEnabled, clampedIso, shutterNs)
+        }
     }
 
     fun previewWhiteBalance(autoEnabled: Boolean, kelvin: Int, tint: Float) {
         lastPreviewWb = Triple(autoEnabled, kelvin, tint)
         lastWbPreviewMs = android.os.SystemClock.uptimeMillis()
-        liveRawRenderer?.setLiveWhiteBalance(autoEnabled, kelvin, tint)
-        cameraController.previewManualWhiteBalance(autoEnabled, kelvin, tint)
+        if (settings.value.captureMode == CaptureMode.VIDEO) {
+            videoController.previewManualWhiteBalance(autoEnabled, kelvin, tint)
+        } else {
+            liveRawRenderer?.setLiveWhiteBalance(autoEnabled, kelvin, tint)
+            cameraController.previewManualWhiteBalance(autoEnabled, kelvin, tint)
+        }
+    }
+
+    fun setVideoResolution(resolution: VideoResolution) = viewModelScope.launch {
+        settingsRepo.updateVideoResolution(resolution)
+    }
+
+    fun setVideoFps(fps: VideoFps) = viewModelScope.launch {
+        settingsRepo.updateVideoFps(fps)
+    }
+
+    fun setVideoBitrate(bitrate: VideoBitrate) = viewModelScope.launch {
+        settingsRepo.updateVideoBitrate(bitrate)
+    }
+
+    fun setVideoLogMode(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.updateVideoLogMode(enabled)
+    }
+
+    fun setVideoColorProfile(profile: com.example.data.VideoColorProfile) = viewModelScope.launch {
+        settingsRepo.updateVideoColorProfile(profile)
+    }
+
+    fun startVideoRecording(hasAudioPermission: Boolean) {
+        videoController.startRecording(hasAudioPermission) { err ->
+            viewModelScope.launch(Dispatchers.Main) {
+                _cameraNotice.value = err
+            }
+        }
+    }
+
+    fun stopVideoRecording() {
+        videoController.stopRecording { result ->
+            viewModelScope.launch(Dispatchers.Main) {
+                if (result.error != null) {
+                    _cameraNotice.value = result.error
+                } else {
+                    val mb = result.sizeBytes / (1024f * 1024f)
+                    val audioTag = if (result.hasAudio) "" else " · silent"
+                    _cameraNotice.value = "Saved ${result.profileSummary} · ${LogTonemapBuilder.formatRecordingTime(result.durationMs)} (${"%.1f".format(mb)} MB$audioTag)"
+                }
+            }
+        }
     }
 
     fun updateExposure(autoEnabled: Boolean, iso: Int, shutterNs: Long) = viewModelScope.launch {
@@ -1746,6 +1812,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         com.example.gl.GpuRawExportEngine.release()
         NightOnnxDenoiser.releaseSession()
         portraitProcessor.release()
+        videoController.release()
         cameraController.release()
         super.onCleared()
     }

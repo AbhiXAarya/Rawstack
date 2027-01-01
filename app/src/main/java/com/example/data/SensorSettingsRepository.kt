@@ -90,6 +90,11 @@ class SensorSettingsRepository(private val context: Context) {
         val SPEKTRA_HALATION_SCALE = floatPreferencesKey("spektra_halation_scale")
         val SPEKTRA_GLIMMERGLASS = floatPreferencesKey("spektra_glimmerglass")
         val SPEKTRA_MIST = floatPreferencesKey("spektra_mist")
+        val VIDEO_RESOLUTION = stringPreferencesKey("video_resolution")
+        val VIDEO_FPS = stringPreferencesKey("video_fps")
+        val VIDEO_BITRATE = stringPreferencesKey("video_bitrate")
+        val VIDEO_LOG_MODE = booleanPreferencesKey("video_log_mode")
+        val VIDEO_COLOR_PROFILE = stringPreferencesKey("video_color_profile")
     }
 
     val settingsFlow: Flow<SensorSettings> = context.sensorSettingsDataStore.data
@@ -199,12 +204,32 @@ class SensorSettingsRepository(private val context: Context) {
                     val savedLook = runCatching {
                         SpektraFilmLook.valueOf(prefs[Keys.SPEKTRA_FILM_LOOK] ?: SpektraFilmLook.NONE.name)
                     }.getOrDefault(SpektraFilmLook.NONE)
-                    (savedLook != SpektraFilmLook.NONE && (prefs[Keys.SPEKTRA_LOOK_STRENGTH] ?: 0.85f) > 0.001f) ||
+                        (savedLook != SpektraFilmLook.NONE && (prefs[Keys.SPEKTRA_LOOK_STRENGTH] ?: 0.85f) > 0.001f) ||
                         (prefs[Keys.SPEKTRA_GRAIN_INTENSITY] ?: 0f) > 0.001f ||
                         (prefs[Keys.SPEKTRA_HALATION_INTENSITY] ?: 0f) > 0.001f ||
                         (prefs[Keys.SPEKTRA_GLIMMERGLASS] ?: 0f) > 0.001f ||
                         (prefs[Keys.SPEKTRA_MIST] ?: 0f) > 0.001f
                 },
+                videoResolution = runCatching {
+                    VideoResolution.valueOf(prefs[Keys.VIDEO_RESOLUTION] ?: VideoResolution.RES_4K.name)
+                }.getOrDefault(VideoResolution.RES_4K),
+                videoFps = runCatching {
+                    VideoFps.valueOf(prefs[Keys.VIDEO_FPS] ?: VideoFps.FPS_30.name)
+                }.getOrDefault(VideoFps.FPS_30),
+                videoBitrate = runCatching {
+                    VideoBitrate.valueOf(prefs[Keys.VIDEO_BITRATE] ?: VideoBitrate.MBPS_80.name)
+                }.getOrDefault(VideoBitrate.MBPS_80),
+                videoLogMode = prefs[Keys.VIDEO_LOG_MODE] ?: false,
+                videoColorProfile = runCatching {
+                    val raw = prefs[Keys.VIDEO_COLOR_PROFILE]
+                    if (raw != null) {
+                        VideoColorProfile.valueOf(raw)
+                    } else if (prefs[Keys.VIDEO_LOG_MODE] == true) {
+                        VideoColorProfile.FLAT_LOG
+                    } else {
+                        VideoColorProfile.HLG10
+                    }
+                }.getOrDefault(VideoColorProfile.HLG10),
             )
         }
 
@@ -433,6 +458,28 @@ class SensorSettingsRepository(private val context: Context) {
         prefs[Keys.SPEKTRA_HALATION_SCALE] = 1.2f
         prefs[Keys.SPEKTRA_GLIMMERGLASS] = 0f
         prefs[Keys.SPEKTRA_MIST] = 0f
+    }
+
+    suspend fun updateVideoResolution(res: VideoResolution) = edit { prefs ->
+        prefs[Keys.VIDEO_RESOLUTION] = res.name
+    }
+
+    suspend fun updateVideoFps(fps: VideoFps) = edit { prefs ->
+        prefs[Keys.VIDEO_FPS] = fps.name
+    }
+
+    suspend fun updateVideoBitrate(bitrate: VideoBitrate) = edit { prefs ->
+        prefs[Keys.VIDEO_BITRATE] = bitrate.name
+    }
+
+    suspend fun updateVideoLogMode(enabled: Boolean) = edit { prefs ->
+        prefs[Keys.VIDEO_LOG_MODE] = enabled
+        prefs[Keys.VIDEO_COLOR_PROFILE] = if (enabled) VideoColorProfile.FLAT_LOG.name else VideoColorProfile.HLG10.name
+    }
+
+    suspend fun updateVideoColorProfile(profile: VideoColorProfile) = edit { prefs ->
+        prefs[Keys.VIDEO_COLOR_PROFILE] = profile.name
+        prefs[Keys.VIDEO_LOG_MODE] = profile == VideoColorProfile.FLAT_LOG || profile == VideoColorProfile.LOGC3_AWG3
     }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
